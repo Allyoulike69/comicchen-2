@@ -1,1731 +1,1910 @@
-// ========= KONFIGURASI URL =========
-const SITE_ROOT = window.location.pathname.split("/").slice(0, -2).join("/") + "/";
-const DATA_URLS = [
-    SITE_ROOT + "p/daftar-comic.json",
-    SITE_ROOT + "p/daftar-comic2.json",
-    SITE_ROOT + "p/daftar-comic3.json",
-    SITE_ROOT + "p/daftar-comic4.json",
-    SITE_ROOT + "p/daftar-comic5.json"
-];
-// Ambil semua file JSON paralel lalu gabung jadi satu list.
-// File yang belum ada / gagal otomatis dianggap kosong,
-// jadi daftar-comic2..5.json boleh dibuat bertahap.
-function fetchAllPages() {
-    return Promise.all(DATA_URLS.map(function(url) {
-        return fetch(url)
-            .then(function(res) { if (!res.ok) throw new Error("skip"); return res.json(); })
-            .then(function(data) { return Array.isArray(data) ? data : (data.pages || []); })
-            .catch(function() { return []; });
-    })).then(function(lists) {
-        var seenCodeByLink = {};
-        var seenCodeTitle = {};
-        var merged = [];
-        lists.forEach(function(items) {
-            items.forEach(function(p) {
-                if (!p || !p.link) return;
-                var code = ((p.code || "").trim());
-                var title = ((p.title || "").trim());
-                if (seenCodeByLink[p.link] !== undefined) {
-                    // link sudah ada: simpan juga HANYA jika code beda & berisi
-                    // (mis. dua komik beda yang sama-sama pakai base.html)
-                    if (!code || code === seenCodeByLink[p.link]) return;
-                } else {
-                    seenCodeByLink[p.link] = code;
-                }
-                if (code && title) {
-                    var ct = code + "|" + title;
-                    if (seenCodeTitle[ct]) return; // salah input: code + nama sama
-                    seenCodeTitle[ct] = true;
-                }
-                merged.push(p);
-            });
-        });
-        return merged;
-    });
-}
-const BASE_URL = SITE_ROOT + "p/";
-const HOME_URL = SITE_ROOT;
-const VIDEO_URL = "https://alyoulikevideo.pages.dev/";
-const SEARCH_PAGE_URL = SITE_ROOT + "search.html";
-
-// ========= GLOBAL VARIABLES =========
-let allPages = [];
-let currentImages = [];
-let currentIndex = 0;
-let zoomLevel = 1.0;
-let maxZoom = 3.0;
-let readerFit = 'fit-horizontal';
-let preloadPages = 3;
-let pageTurnSide = 'right';
-let scrollSpeed = 240;
-let currentPageTitle = '';
-let catalogWaiters = [];
-
-// Jalankan cb setelah katalog komik termuat (agar slug sama dengan dashboard)
-function whenCatalogReady(cb) {
-    if (Array.isArray(allPages) && allPages.length) { try { cb(); } catch (e) {} return; }
-    catalogWaiters.push(cb);
-}
-function flushCatalogWaiters() {
-    const waiters = catalogWaiters;
-    catalogWaiters = [];
-    waiters.forEach(function (cb) { try { cb(); } catch (e) {} });
-}
-
-// ========= FUNGSI UNTUK MENDAPATKAN ID KOMIK DARI URL =========
-var APP_BUILD = "20261004-v9";
-
-function getComicIdFromUrl() {
-    const path = window.location.pathname;
-    const fileName = path.split('/').pop();
-    // base.html = 1 halaman dinamis untuk semua komik: id diambil dari ?id= / ?code=
-    // (atau #fragment sebagai cadangan)
-    if (fileName.toLowerCase() === "base.html") {
-        try {
-            const q = new URLSearchParams(window.location.search);
-            const id = (q.get("id") || q.get("code") || "").trim().replace(/^#/, "");
-            if (id) return id;
-            const h = (window.location.hash || "").replace(/^#/, "").trim();
-            if (h) return h;
-        } catch (e) {}
-    }
-    const comicId = fileName.replace('.html', '');
-    return comicId;
-}
-
-// Slug untuk Like/Share/Read — HARUS sama dengan yang dipakai dash/comic.html
-// (entrySlugs): nama file link tanpa .html, atau "base-<code>" untuk base.html.
-function getTrackSlug() {
-    const comicId = getComicIdFromUrl();
-    const pages = Array.isArray(allPages) ? allPages : [];
-    const entry = pages.find(function (p) {
-        if (!p) return false;
-        const code = String(p.code || '').trim().replace(/^#+/, '');
-        const base = String(p.link || '').split('?')[0].split('/').pop().replace(/\.html$/i, '');
-        return code === comicId || base === comicId;
-    });
-    if (entry) {
-        const link = String(entry.link || '').trim();
-        const base = link.split('?')[0].split('/').pop().replace(/\.html$/i, '');
-        const codeNum = String(entry.code || '').trim().replace(/^#+/, '');
-        if (base && base.toLowerCase() !== 'base') return base;
-        if (/base\.html/i.test(link) && codeNum) return 'base-' + codeNum;
-        if (codeNum) return codeNum;
-    }
-    // Fallback kalau katalog belum termuat: pakai id mentah (link katalog = angka)
-    return comicId;
-}
-
-// ========= FUNGSI UNTUK MENGUPDATE PAGE TITLE & INFO =========
-function updatePageTitleFromData(allPages) {
-    const comicId = getComicIdFromUrl();
-    const titleSpan = document.getElementById('pageTitleNumber');
-    
-    const comicData = allPages.find(page => {
-        const linkFileName = ((page.link || '').split('?')[0]).replace('.html', '');
-        const codeNorm = ((page.code || '').trim());
-        return linkFileName === comicId || page.title === `#${comicId}` || page.title === comicId || codeNorm === `#${comicId}` || codeNorm === comicId;
-    });
-    
-    if (comicData) {
-        let displayTitle = comicData.title;
-        if (!displayTitle.startsWith('#')) {
-            displayTitle = '#' + displayTitle;
-        }
-        titleSpan.textContent = displayTitle;
-        try { document.title = comicData.title; } catch (e) {}
-        console.log(`Page title updated to: ${displayTitle} from JSON data`);
-        
-        populateInfo(comicData, allPages);
-    } else {
-        titleSpan.textContent = `#${comicId}`;
-        try { document.title = `#${comicId}`; } catch (e) {}
-        console.log(`Page title fallback to: #${comicId} (not found in JSON)`);
-    }
-}
-
-// Waktu relatif: "2 months, 3 weeks ago" dari tanggal upload ke hari ini
-function timeAgo(dateStr) {
-    if (!dateStr || dateStr === '-') return '';
-    var d = new Date(dateStr);
-    if (isNaN(d.getTime())) return '';
-    var diff = Date.now() - d.getTime();
-    if (diff < 0) return '';
-    function u(n, w) { return n + ' ' + w + (n === 1 ? '' : 's'); }
-    var mins = Math.floor(diff / 60000);
-    if (mins < 1) return 'just now';
-    if (mins < 60) return u(mins, 'minute') + ' ago';
-    var hours = Math.floor(mins / 60);
-    if (hours < 24) return u(hours, 'hour') + ' ago';
-    var days = Math.floor(hours / 24);
-    if (days < 7) return u(days, 'day') + ' ago';
-    var years = Math.floor(days / 365);
-    var restY = days % 365;
-    var months = Math.floor(restY / 30);
-    var restM = restY % 30;
-    var weeks = Math.floor(restM / 7);
-    var ddays = restM % 7;
-    var parts = [];
-    if (years > 0) parts.push(u(years, 'year'));
-    if (months > 0) parts.push(u(months, 'month'));
-    if (weeks > 0) parts.push(u(weeks, 'week'));
-    if (ddays > 0 && parts.length < 2) parts.push(u(ddays, 'day'));
-    parts = parts.slice(0, 2);
-    if (parts.length === 0) return u(days, 'day') + ' ago';
-    return parts.join(' ') + ' ago';
-}
-
-function populateInfo(data, allPages) {
-    function getCounts(field) {
-        const counts = {};
-        allPages.forEach(p => {
-            const val = p[field];
-            if (val && val !== '-' && val !== '') {
-                val.split(',').forEach(v => {
-                    const key = v.trim().toLowerCase();
-                    counts[key] = (counts[key] || 0) + 1;
-                });
-            }
-        });
-        return counts;
-    }
-    const tagFields = ['Parodies','Characters','Tags','Artists','Groups','Languages','Categories'];
-    const plainFields = ['Pages','Uploaded'];
-    const codeEl = document.getElementById('info-code');
-    if (codeEl) {
-        const val = data['code'];
-        if (val === undefined || val === '' || val === '-') {
-            codeEl.closest('.info-item').style.display = 'none';
-        } else {
-            codeEl.textContent = val;
-            codeEl.onclick = function() {
-                navigator.clipboard.writeText(val).then(() => {
-                    const toast = document.createElement('div');
-                    toast.textContent = 'Copied!';
-                    toast.style.cssText = 'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:10px 20px;border-radius:6px;z-index:9999;font-size:14px;';
-                    document.body.appendChild(toast);
-                    setTimeout(() => toast.remove(), 1500);
-                });
-            };
-        }
-    }
-    const titleEl = document.getElementById('info-title');
-    if (titleEl) {
-        const val = data['title'];
-        if (val === undefined || val === '' || val === '-') {
-            titleEl.closest('.info-item').style.display = 'none';
-        } else {
-            titleEl.innerHTML = val.replace(/\[([^\]]+)\]/g, '<span style="color:#999;">[$1]</span>');
-        }
-    }
-    tagFields.forEach(f => {
-        const el = document.getElementById('info-' + f.toLowerCase());
-        if (el) {
-            const val = data[f];
-            if (val === undefined || val === '-' || String(val).trim() === '') {
-                el.closest('.info-item').style.display = 'none';
-            } else {
-                const counts = getCounts(f);
-                const pageMap = {'Tags':'tag','Parodies':'parody','Characters':'character','Artists':'artist','Groups':'group','Languages':'language','Categories':'category'};
-                const page = pageMap[f];
-                el.innerHTML = val.split(',').map(v => {
-                    const name = v.trim();
-                    const count = counts[name.toLowerCase()] || 0;
-                    const tagName = page ? '<a href="../'+page+'.html?q='+encodeURIComponent(name)+'" class="tag-name">'+name+'</a>' : '<span class="tag-name">'+name+'</span>';
-                    return '<span class="info-tag">'+tagName+'<span class="tag-count">'+count+'</span></span>';
-                }).join('');
-            }
-        }
-    });
-    plainFields.forEach(f => {
-        const el = document.getElementById('info-' + f.toLowerCase());
-        if (el) {
-            const val = data[f];
-            if (val === undefined || val === '-' || String(val).trim() === '') {
-                el.closest('.info-item').style.display = 'none';
-            } else if (f === 'Uploaded') {
-                var rel = timeAgo(val);
-                if (rel) {
-                    el.innerHTML = escapeHtml(rel) + ' <span class="upload-date">(' + escapeHtml(val) + ')</span>';
-                } else {
-                    el.textContent = val;
-                }
-            } else {
-                el.textContent = val;
-            }
-        }
-    });
-    const cover = document.getElementById('info-cover');
-    if (cover && data.image) {
-        cover.src = proxied(data.image);
-        var infoBox = document.getElementById('infocomic-container');
-        if (infoBox) infoBox.style.setProperty('--cover-bg', 'url("' + String(data.image).replace(/"/g, '%22') + '")');
-    }
-}
-
-// ========= FUNGSI UNTUK STORAGE KEYS =========
-function getComicIdForStorage() {
-    return window.location.pathname + currentPageTitle;
-}
-
-// ========= PROGRESS FUNCTIONS =========
-function saveProgress(pageIndex) {
-    const comicId = getComicIdForStorage();
-    sessionStorage.setItem(`reader_progress_${comicId}`, pageIndex.toString());
-    console.log('Progress saved to sessionStorage:', pageIndex);
-}
-
-function getProgress() {
-    const comicId = getComicIdForStorage();
-    const saved = sessionStorage.getItem(`reader_progress_${comicId}`);
-    if (saved && !isNaN(parseInt(saved))) {
-        return parseInt(saved);
-    }
-    return 0;
-}
-
-function clearProgress() {
-    const comicId = getComicIdForStorage();
-    sessionStorage.removeItem(`reader_progress_${comicId}`);
-    console.log('Progress cleared for:', comicId);
-}
-
-// ========= HIGHLIGHT FUNCTIONS =========
-function highlightGalleryImage(imageIndex) {
-    const gallery = document.getElementById('comic-gallery');
-    if (!gallery) return;
-    
-    const images = gallery.querySelectorAll('img');
-    if (images.length > 0 && imageIndex >= 0 && imageIndex < images.length) {
-        images.forEach(img => img.classList.remove('highlight'));
-        images[imageIndex].classList.add('highlight');
-        images[imageIndex].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setTimeout(() => {
-            images[imageIndex].classList.remove('highlight');
-        }, 2000);
-    }
-}
-
-// CDN proxy: semua gambar ibb otomatis dilewatkan cache cepat.
-// Kamu tetap tempel link ibb biasa — tidak perlu edit satu-satu.
-// Proxy DIMATIKAN sementara (gambar broken di browser — diduga images.weserv.nl
-// tidak bisa diakses dari sisi pengguna). Kembalikan ke versi proxy kapan saja.
-// Link ibb dipakai langsung seperti semula.
-function proxied(url) {
-    return url;
-}
-
-// ========= READER FUNCTIONS =========
-function openReader(index) {
-    currentIndex = index;
-    zoomLevel = 1.0;
-    updateMaxZoom();
-    
-    document.getElementById('manga-reader').style.display = 'flex';
-    closeReaderSettings();
-    try { if (window.__vhHideSocialBars) window.__vhHideSocialBars(); } catch (e) {}
-    showCurrentPage();
-    try { if (window.VH_hitRead) window.VH_hitRead(); } catch (e) {}
-    console.log('Reader opened at page:', index + 1);
-}
-
-function showCurrentPage() {
-    const img = document.getElementById('reader-image');
-    const content = document.getElementById('reader-content');
-    img.onload = applyZoomTransform;
-    img.src = proxied(currentImages[currentIndex]);
-    applyReaderFit();
-    applyZoomTransform();
-    const pageText = `${currentIndex + 1} of ${currentImages.length}`;
-    document.getElementById('page-counter').textContent = pageText;
-    document.getElementById('page-counter-bottom').textContent = pageText;
-    updateZoomLabels();
-    // Jump on page turn: kembali ke bagian atas gambar.
-    if (content) content.scrollTop = 0;
-    saveProgress(currentIndex);
-    preloadReaderPages();
-}
-
-function nextPage() { 
-    if (currentIndex < currentImages.length - 1) { 
-        currentIndex++; 
-        showCurrentPage();
-    } else if (currentIndex === currentImages.length - 1) {
-        clearProgress();
-    }
-}
-
-function prevPage() { 
-    if (currentIndex > 0) { 
-        currentIndex--; 
-        showCurrentPage();
-    } 
-}
-
-function firstPage() { 
-    currentIndex = 0; 
-    showCurrentPage();
-}
-
-function lastPage() { 
-    currentIndex = currentImages.length - 1; 
-    showCurrentPage();
-}
-
-function zoomIn() { 
-    updateMaxZoom(); 
-    applyZoomAt(Math.min(maxZoom, zoomLevel + 0.25)); 
-}
-
-function zoomOut() { 
-    applyZoomAt(Math.max(1.0, zoomLevel - 0.25)); 
-}
-
-function closeReader() { 
-    document.getElementById('manga-reader').style.display = 'none';
-    closeReaderSettings();
-    try { if (window.__vhShowSocialBars) window.__vhShowSocialBars(); } catch (e) {}
-    const lastPageRead = getProgress();
-    if (lastPageRead > 0) {
-        setTimeout(() => {
-            highlightGalleryImage(lastPageRead);
-        }, 100);
-    }
-}
-
-function updateMaxZoom() { 
-    maxZoom = 3.0; 
-}
-
-// ========= READER SETTINGS =========
-// Wrapper diukur sesuai zoom supaya area scroll mencakup semua sisi gambar.
-// Tanpa ini, transform:scale() dari tengah membuat sisi kiri minus dan tidak bisa di-scroll.
-function applyZoomTransform() {
-    const img = document.getElementById('reader-image');
-    const wrap = document.getElementById('reader-zoom-wrap');
-    const content = document.getElementById('reader-content');
-    if (!img || !wrap || !content) return;
-
-    const nw = img.naturalWidth || img.offsetWidth || 0;
-    const nh = img.naturalHeight || img.offsetHeight || 0;
-    if (!nw || !nh) return;
-
-    const cs = getComputedStyle(content);
-    const availW = Math.max(1, content.clientWidth - parseFloat(cs.paddingLeft || 0) - parseFloat(cs.paddingRight || 0));
-    const availH = Math.max(1, content.clientHeight - parseFloat(cs.paddingTop || 0) - parseFloat(cs.paddingBottom || 0));
-
-    let showW, showH;
-    if (readerFit === 'fit-horizontal') {
-        showW = availW;
-        showH = nh * (availW / nw);
-    } else {
-        const fit = Math.min(1, availW / nw, availH / nh);
-        showW = nw * fit;
-        showH = nh * fit;
-    }
-
-    img.style.width = showW + 'px';
-    img.style.height = showH + 'px';
-    img.style.transformOrigin = 'top left';
-    img.style.transform = `scale(${zoomLevel})`;
-
-    wrap.style.width = (showW * zoomLevel) + 'px';
-    wrap.style.height = (showH * zoomLevel) + 'px';
-    updateZoomLabels();
-}
-
-// Zoom mengikuti area yang sedang dilihat, bukan selalu kembali ke tengah.
-function applyZoomAt(nextZoom) {
-    const img = document.getElementById('reader-image');
-    const content = document.getElementById('reader-content');
-    if (!img || !content) return;
-
-    const oldRect = img.getBoundingClientRect();
-    const viewRect = content.getBoundingClientRect();
-    const viewW = content.clientWidth || viewRect.width;
-    const viewH = content.clientHeight || viewRect.height;
-
-    // Titik fokus = tengah area yang sedang terlihat, dalam fraksi gambar.
-    let fx = 0.5, fy = 0.5;
-    if (oldRect.width > 0) {
-        fx = (viewRect.left + viewW / 2 - oldRect.left) / oldRect.width;
-        fx = Math.max(0, Math.min(1, fx));
-    }
-    if (oldRect.height > 0) {
-        fy = (viewRect.top + viewH / 2 - oldRect.top) / oldRect.height;
-        fy = Math.max(0, Math.min(1, fy));
-    }
-
-    zoomLevel = nextZoom;
-    applyZoomTransform();
-
-    const newRect = img.getBoundingClientRect();
-    const imgLeftInScroll = newRect.left - viewRect.left + content.scrollLeft;
-    const imgTopInScroll = newRect.top - viewRect.top + content.scrollTop;
-    const maxLeft = Math.max(0, content.scrollWidth - content.clientWidth);
-    const maxTop = Math.max(0, content.scrollHeight - content.clientHeight);
-
-    content.scrollLeft = Math.max(0, Math.min(maxLeft, imgLeftInScroll + fx * newRect.width - viewW / 2));
-    content.scrollTop = Math.max(0, Math.min(maxTop, imgTopInScroll + fy * newRect.height - viewH / 2));
-}
-
-function zoomPercent() {
-    return zoomLevel.toFixed(1) + 'x';
-}
-
-function updateZoomLabels() {
-    const text = zoomPercent();
-    ['zoom-level', 'zoom-level-bottom'].forEach(function (id) {
-        const el = document.getElementById(id);
-        if (el) el.textContent = text;
-    });
-    // Dropdown settings memakai label persen, tapi nilainya tetap angka zoom.
-    const sel = document.getElementById('settings-zoom');
-    if (sel && sel.tagName === 'SELECT') sel.value = String(Number(zoomLevel.toFixed(2)));
-}
-
-function updateSettingsUI() {
-    const preloadSel = document.getElementById('preload-select');
-    if (preloadSel) preloadSel.value = String(preloadPages);
-
-    const scalingSel = document.getElementById('scaling-select');
-    if (scalingSel) scalingSel.value = readerFit;
-
-    document.querySelectorAll('#reader-settings [data-turn]').forEach(function (btn) {
-        btn.classList.toggle('active', btn.getAttribute('data-turn') === pageTurnSide);
-    });
-    updateZoomLabels();
-}
-
-function applyReaderFit() {
-    const content = document.getElementById('reader-content');
-    if (!content) return;
-    content.classList.remove('fit-both', 'fit-horizontal', 'fit-original');
-    content.classList.add(readerFit);
-    updateSettingsUI();
-}
-
-function setReaderFit(mode) {
-    readerFit = mode;
-    applyReaderFit();
-    // Hitung ulang ukuran gambar: tanpa ini inline width/height dari fit-horizontal
-    // tetap dipakai sehingga Fit page terlihat tidak berubah.
-    applyZoomTransform();
-}
-
-function toggleImageScaling() {
-    setReaderFit(readerFit === 'fit-horizontal' ? 'fit-both' : 'fit-horizontal');
-}
-
-function setZoomLevel(value) {
-    const target = Math.max(1, Math.min(maxZoom, parseFloat(value) || 1));
-    applyZoomAt(target);
-}
-
-function resetZoom() {
-    setZoomLevel(1.0);
-}
-
-function setPreloadPages(n) {
-    preloadPages = n;
-    updateSettingsUI();
-    preloadReaderPages();
-}
-
-function preloadReaderPages() {
-    if (!currentImages.length) return;
-    for (let step = 1; step <= preloadPages; step++) {
-        [currentIndex - step, currentIndex + step].forEach(function (i) {
-            if (i < 0 || i >= currentImages.length) return;
-            const im = new Image();
-            im.src = proxied(currentImages[i]);
-        });
-    }
-}
-
-function setPageTurn(side) {
-    pageTurnSide = side;
-    updateSettingsUI();
-}
-
-function readerImageClick(e) {
-    const img = e && e.currentTarget ? e.currentTarget : document.getElementById('reader-image');
-    if (!img) return;
-    const rect = img.getBoundingClientRect();
-    const isRight = ((e && e.clientX ? e.clientX : rect.left + rect.width / 2) - rect.left) >= rect.width / 2;
-    if (pageTurnSide === 'right') {
-        if (isRight) nextPage(); else prevPage();
-    } else {
-        if (isRight) prevPage(); else nextPage();
-    }
-}
-
-function scrollReader(dir, fast) {
-    const content = document.getElementById('reader-content');
-    if (!content) return;
-    content.scrollTop += dir * scrollSpeed * (fast ? 2 : 1);
-}
-
-function closeReaderSettings() {
-    const panel = document.getElementById('reader-settings');
-    if (panel) panel.classList.remove('show');
-}
-
-function toggleReaderSettings(btn) {
-    const panel = document.getElementById('reader-settings');
-    if (!panel) return;
-    const willOpen = !panel.classList.contains('show');
-    panel.classList.toggle('show', willOpen);
-    if (willOpen) updateSettingsUI();
-    if (btn) btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-}
-
-// Tutup panel saat klik di luar panel / tombol gear.
-document.addEventListener('click', function (e) {
-    const panel = document.getElementById('reader-settings');
-    if (!panel || !panel.classList.contains('show')) return;
-    const t = e.target;
-    if (panel.contains(t)) return;
-    if (t && t.closest && t.closest('.settings-btn')) return;
-    closeReaderSettings();
-});
-
-// Hitung ulang ukuran gambar saat jendela diubah.
-window.addEventListener('resize', function () {
-    const r = document.getElementById('manga-reader');
-    if (r && r.style.display === 'flex') applyZoomTransform();
-});
-
-// ========= GALLERY INIT =========
-let galleryItemsPerPage = 30;
-let galleryCurrentCount = 0;
-
-// Isi #raw-links dari id-comic.json (cocok code halaman).
-// Tidak ketemu / gagal → pakai isi bawaan HTML seperti biasa.
-// Cari code dari katalog untuk halaman tanpa parameter (mis. base.html polos:
-// cari entri yang link-nya file ini, ambil code-nya).
-function resolveCatalogCode() {
-    try {
-        if (typeof allPages === "undefined" || !allPages) return "";
-        var me = "";
-        try { me = window.location.pathname.split("/").pop().toLowerCase(); } catch (e) {}
-        for (var i = 0; i < allPages.length; i++) {
-            var lk = ((allPages[i] && allPages[i].link) || "").split("/").pop().toLowerCase();
-            if (lk && lk === me) {
-                return (((allPages[i] && allPages[i].code) || "").trim().replace(/^#/, ""));
-            }
-        }
-    } catch (e) {}
-    return "";
-}
-
-// Ingatan navigasi komik (untuk URL cantik yang landing di base.html).
-function lastClickedId() {
-    try {
-        var raw = localStorage.getItem("lastComic");
-        if (!raw) return "";
-        var o = JSON.parse(raw);
-        if (!o || !o.id) return "";
-        if ((Date.now() - (o.t || 0)) > 15 * 60 * 1000) return "";
-        return String(o.id);
-    } catch (e) { return ""; }
-}
-function sessionComicId() {
-    // Hanya format baru {id,t,v:2} yang dipercaya. Format lama (string polos
-    // era fallback) SELALU ditolak — itu sumber ingatan basi #497908.
-    try {
-        var raw = sessionStorage.getItem("currentComic") || "";
-        if (!raw) return "";
-        var o = JSON.parse(raw);
-        if (o && o.v === 2 && o.id) return String(o.id);
-        return "";
-    } catch (e) { return ""; }
-}
-function rememberComicId(id) {
-    if (!id) return;
-    try { sessionStorage.setItem("currentComic", JSON.stringify({ id: String(id), t: Date.now(), v: 2 })); } catch (e) {}
-}
-function beautifyUrl(id, wasExplicit) {
-    try {
-        if (wasExplicit) return;
-        if (!id || !/^\d+$/.test(String(id))) return;
-        var path = window.location.pathname;
-        var cur = path.split("/").pop();
-        if (cur === String(id)) return;
-        var base = path.replace(/[^\/]*$/, "");
-        window.history.replaceState(null, "", base + id);
-    } catch (e) {}
-}
-
-function loadIdPictures() {
-    var rawId = "";
-    try { rawId = getComicIdFromUrl(); } catch (e) {}
-    var explicit = !!(rawId && rawId !== "base");
-    var comicId = rawId;
-    // base.html polos: code diambil dari entri katalog yang link-nya file ini
-    if (!explicit) {
-        try {
-            var resolved = resolveCatalogCode();
-            if (resolved) comicId = resolved;
-        } catch (e) {}
-    }
-    // landing dari URL cantik yang kena redirect (id hilang di jalan).
-    // reload/back: ingatan tab ini pasti benar (halaman sama dibuka ulang).
-    // navigasi baru: HANYA klik segar (<15 mnt). Session basi dilarang
-    // karena pernah menimpa klik baru dengan komik lama.
-    if (!explicit && (!comicId || comicId === "base")) {
-        try {
-            var _nt = "";
-            try {
-                var _nav = performance.getEntriesByType("navigation");
-                if (_nav && _nav[0] && _nav[0].type) _nt = _nav[0].type;
-            } catch (e0) {}
-            if (_nt === "reload" || _nt === "back_forward") {
-                comicId = sessionComicId() || lastClickedId() || comicId;
-            } else {
-                comicId = lastClickedId() || comicId;
-            }
-        } catch (e) {}
-    }
-    var ID_URLS = ["id-comic.json", "id-comic2.json", "id-comic3.json",
-        "id-comic4.json", "id-comic5.json"];
-    return Promise.all(ID_URLS.map(function(u) {
-        return fetch(u + "?t=" + Date.now())
-            .then(function(res) { if (!res.ok) throw new Error("skip"); return res.json(); })
-            .then(function(data) {
-                var l = (data && data["raw-links"]) || (data && data.pages) || data || [];
-                return Array.isArray(l) ? l : [];
-            })
-            .catch(function() { return []; });
-    })).then(function(all) {
-            var seenId = {};
-            var list = [];
-            all.forEach(function(items) {
-                items.forEach(function(e) {
-                    var k = ((e && e.code) || "").trim();
-                    if (k) {
-                        if (seenId[k]) return;
-                        seenId[k] = true;
-                    }
-                    list.push(e);
-                });
-            });
-            var code = "#" + comicId;
-            var found = null;
-            var i;
-            for (i = 0; i < list.length; i++) {
-                var c = ((list[i] && list[i].code) || "").trim();
-                if (c && (c === code || c === comicId)) { found = list[i]; break; }
-            }
-            // tidak ketemu & tanpa parameter: JANGAN tampilkan komik lain (menyesatkan)!
-            // Biarkan gallery kosong + judul jujur. (Dulu: fallback entri pertama.)
-            if (!found && !explicit) {
-                try {
-                    var ts0 = document.getElementById("pageTitleNumber");
-                    if (ts0) ts0.textContent = "#?";
-                    currentPageTitle = "#?";
-                    try { document.title = "Komik tidak ditemukan"; } catch (e0) {}
-                } catch (e) {}
-            }
-            if (found && found.picture) {
-                var pic = Array.isArray(found.picture) ? found.picture.join(" ") : String(found.picture);
-                if (!pic.trim()) return;
-                var showId = (((found && found.code) || "").trim().replace(/^#/, "")) || comicId;
-                try {
-                    var ts = document.getElementById("pageTitleNumber");
-                    var curT = ts ? ts.textContent : "";
-                    if (!curT || curT === "#" + rawId || curT === "#" + comicId) {
-                        if (ts) ts.textContent = "#" + showId;
-                        currentPageTitle = "#" + showId;
-                        try { document.title = "#" + showId; } catch (e2) {}
-                    }
-                } catch (e) {}
-                var el = document.getElementById("raw-links");
-                if (el) el.textContent = pic;
-                rememberComicId(showId);
-                beautifyUrl(showId, explicit);
-            }
-        })
-        .catch(function() {});
-}
-
-function initGallery() {
-    const rawLinksEl = document.getElementById('raw-links');
-    const gallery = document.getElementById('comic-gallery');
-    gallery.innerHTML = '';
-    currentImages = rawLinksEl.innerText.split(/\s+/).filter(u => u.startsWith("http"));
-    
-    console.log('Total images loaded:', currentImages.length);
-    
-    galleryCurrentCount = 0;
-    renderGalleryItems();
-    
-    const savedProgress = getProgress();
-    if (savedProgress > 0 && savedProgress < currentImages.length) {
-        setTimeout(() => {
-            highlightGalleryImage(savedProgress);
-        }, 500);
-    }
-}
-
-function renderGalleryItems() {
-    const gallery = document.getElementById('comic-gallery');
-    const nextCount = Math.min(galleryCurrentCount + galleryItemsPerPage, currentImages.length);
-    
-    for (let i = galleryCurrentCount; i < nextCount; i++) {
-        const img = document.createElement('img');
-        img.src = proxied(currentImages[i]);
-        img.loading = "lazy";
-        img.setAttribute('data-index', i);
-        img.alt = `Page ${i + 1}`;
-        img.onclick = () => openReader(i);
-        gallery.appendChild(img);
-    }
-    galleryCurrentCount = nextCount;
-    
-    const showMoreBtn = document.getElementById('showMoreBtn');
-    const showAllBtn = document.getElementById('showAllBtn');
-    if (showMoreBtn) showMoreBtn.style.display = galleryCurrentCount >= currentImages.length ? 'none' : 'inline-block';
-    if (showAllBtn) showAllBtn.style.display = galleryCurrentCount >= currentImages.length ? 'none' : 'inline-block';
-}
-
-function showMore() {
-    renderGalleryItems();
-}
-
-function showAll() {
-    const gallery = document.getElementById('comic-gallery');
-    for (let i = galleryCurrentCount; i < currentImages.length; i++) {
-        const img = document.createElement('img');
-        img.src = proxied(currentImages[i]);
-        img.loading = "lazy";
-        img.setAttribute('data-index', i);
-        img.alt = `Page ${i + 1}`;
-        img.onclick = () => openReader(i);
-        gallery.appendChild(img);
-    }
-    galleryCurrentCount = currentImages.length;
-    const showMoreBtn = document.getElementById('showMoreBtn');
-    const showAllBtn = document.getElementById('showAllBtn');
-    if (showMoreBtn) showMoreBtn.style.display = 'none';
-    if (showAllBtn) showAllBtn.style.display = 'none';
-}
-
-// ========= MORE LIKE THIS =========
-const TITLE_STOPWORDS = new Set(['english','translated','mtl','raw','japanese','chinese','spanish','french','korean','russian','digital','decensored','uncensored','censored','colored','colorized','complete','scans','scanlation','translation','dl','version','official','web','compilation','anthology']);
-
-function getTitleTokens(title) {
-    if (!title) return [];
-    let t = title.toLowerCase();
-    t = t.replace(/[\[\](){}]/g, ' ');
-    t = t.replace(/\b(chapter|ch|volume|vol|part|episode|ep|omake|extra|side|special|pilot|prologue|epilogue|afterword)\b/g, ' ');
-    t = t.replace(/\d+[a-z0-9]*/g, ' ');
-    t = t.replace(/[^\p{L}\p{N}\s]/gu, ' ');
-    const tokens = t.split(/\s+/).filter(w => w && w.length >= 2 && !TITLE_STOPWORDS.has(w));
-    return [...new Set(tokens)];
-}
-
-function getTitleOverlap(a, b) {
-    if (!a.length || !b.length) return 0;
-    const count = a.filter(t => b.includes(t)).length;
-    return count >= 2 ? count : 0;
-}
-
-function getLeadingBracket(title) {
-    if (!title) return '';
-    const m = title.match(/\[([^\]]+)\]/);
-    if (!m) return '';
-    let s = m[1].toLowerCase();
-    s = s.replace(/[\[\](){}]/g, ' ').replace(/\s+/g, ' ').trim();
-    return s;
-}
-
-function getBracketScore(currBracket, itemBracket) {
-    if (!currBracket || !itemBracket) return 0;
-    if (currBracket === itemBracket) return 10;
-    const a = currBracket.split(' ').filter(w => w.length >= 2);
-    const b = itemBracket.split(' ').filter(w => w.length >= 2);
-    if (!a.length || !b.length) return 0;
-    const shared = a.filter(t => b.includes(t)).length;
-    return shared > 0 ? shared * 3 : 0;
-}
-
-function renderMoreLikeThis() {
-    const container = document.getElementById('more-like-this-grid');
-    if (!container) return;
-    if (!allPages.length) { container.innerHTML = ''; return; }
-
-    const pageId = window.location.pathname.split('/').pop().replace('.html','');
-    let codeId = null;
-    try {
-        const q = new URLSearchParams(window.location.search);
-        codeId = (q.get("id") || q.get("code") || "").trim().replace(/^#/, "");
-    } catch (e) {}
-    const normCode = function(s) { return ((s || "").trim()).replace(/^#/, ""); };
-    const current = allPages.find(item =>
-        ((item.link || "").split("?")[0]) === pageId + ".html" ||
-        (codeId && normCode(item.code) === codeId) ||
-        item.code === "#" + pageId ||
-        item.title === currentPageTitle
-    );
-    if (!current) { container.innerHTML = ''; return; }
-
-    const fields = ['Parodies','Characters','Tags','Artists','Groups','Languages','Categories'];
-    const priorityFields = ['Groups','Artists','Parodies','Characters'];
-    const minCheck = ['Tags'];
-    const weights = {'Groups':6,'Artists':5,'Parodies':4,'Characters':4,'Tags':1,'Languages':1,'Categories':1};
-    const titleWeight = 7;
-    function getVals(s) { return (!s || s==='-') ? [] : s.split(',').map(v=>v.trim().toLowerCase()).filter(v=>v); }
-    const curr = {};
-    fields.forEach(f => { curr[f] = getVals(current[f]); });
-    const tagCount = curr['Tags'].length;
-    const minTagMatch = Math.min(5, tagCount);
-    const currTitleTokens = getTitleTokens(current.title);
-    const currBracket = getLeadingBracket(current.title);
-
-    let scored = [];
-    for (const item of allPages) {
-        if (item.link === current.link && item.code === current.code) continue;
-        let totalMatch = 0, score = 0, priScore = 0;
-        for (const f of fields) {
-            const a = curr[f], b = getVals(item[f]);
-            if (!a.length || !b.length) continue;
-            const matches = b.filter(v => a.includes(v));
-            if (matches.length) {
-                if (minCheck.includes(f)) totalMatch += matches.length;
-                score += matches.length * (weights[f] || 1);
-                if (priorityFields.includes(f)) priScore += matches.length * (weights[f] || 1);
-            }
-        }
-        const bracketScore = getBracketScore(currBracket, getLeadingBracket(item.title));
-        const titleScore = getTitleOverlap(currTitleTokens, getTitleTokens(item.title)) * titleWeight;
-        if (priScore > 0 || totalMatch >= minTagMatch || titleScore > 0 || bracketScore > 0) scored.push({ item, totalMatch, score, priScore, titleScore, bracketScore });
-    }
-
-    scored.sort((a,b) => b.priScore - a.priScore || b.bracketScore - a.bracketScore || b.titleScore - a.titleScore || b.totalMatch - a.totalMatch || b.score - a.score);
-    const selected = [];
-    for (const s of scored) {
-        if ((s.priScore > 0 || s.titleScore > 0 || s.bracketScore > 0) && selected.length < 12) selected.push(s.item);
-    }
-    for (const s of scored) {
-        if (selected.length >= 12) break;
-        if (!selected.includes(s.item)) selected.push(s.item);
-    }
-    if (selected.length === 0) {
-        // tidak ada yang mirip (mis. metadata masih kosong) → tampilkan terbaru
-        renderItems(container, allPages.filter(item => item.link !== current.link).slice(0, 12));
+// main.js - Semua script termasuk video player
+
+// ==================== SIDE RECOMMEND HEIGHT ALIGN ====================
+// Membuat bagian bawah Recommend di side panel sejajar dengan videoInfoSideRow
+function alignSideRecommendToInfoRow() {
+    const sidePanel = document.querySelector('.side-panel');
+    const recommend = sidePanel ? sidePanel.querySelector('.recommend-container') : null;
+    const infoRow = document.getElementById('videoInfoSideRow');
+    if (!recommend) return;
+
+    // Di bawah 1111px side panel disembunyikan, jadi tidak perlu diatur
+    if (window.innerWidth < 1111) {
+        recommend.style.height = '';
         return;
     }
-    renderItems(container, selected);
+    if (!sidePanel || !infoRow || !sidePanel.classList.contains('is-visible') || infoRow.offsetParent === null) {
+        recommend.style.height = '';
+        return;
+    }
+
+    const recommendTop = recommend.getBoundingClientRect().top;
+    const infoBottom = infoRow.getBoundingClientRect().bottom;
+    const desiredHeight = Math.round(infoBottom - recommendTop);
+
+    if (desiredHeight > 150) {
+        recommend.style.height = desiredHeight + 'px';
+    } else {
+        recommend.style.height = '';
+    }
 }
 
-function renderItems(container, items) {
-    container.innerHTML = items.map(item => {
-        const link = item.link.startsWith('http') ? item.link : BASE_URL + item.link;
-        const imgUrl = proxied(item.image) || "https://placehold.co/400x600?text=No+Image";
-        const title = item.title || "Untitled";
-        return `<div class="comic-item">
-            <a href="${link}" style="text-decoration:none;">
-                <div class="comic-thumb-container">
-                    <img class="comic-thumb" src="${imgUrl}" alt="${escapeHtml(title)}" loading="lazy" onerror="this.src='https://placehold.co/400x600?text=Error'">
-                </div>
-                <div class="comic-title">${escapeHtml(title)}</div>
-            </a>
-        </div>`;
-    }).join('');
-    enableMltSlider();
+function scheduleSideRecommendAlign() {
+    requestAnimationFrame(() => {
+        alignSideRecommendToInfoRow();
+        requestAnimationFrame(alignSideRecommendToInfoRow);
+    });
 }
 
-// Geser-drag slider More-Like-This (momentum + snap, klik dibatalkan jika drag).
-function enableMltSlider() {
-    var slider = document.getElementById("more-like-this-grid");
-    if (!slider || slider.dataset.sliderOn) return;
-    slider.dataset.sliderOn = "1";
-    var isDown = false, startX = 0, scrollLeftPos = 0;
-    var hasDragged = false, lastX = 0, lastTime = 0, velocity = 0, rafId = null;
+window.addEventListener('resize', scheduleSideRecommendAlign);
+window.addEventListener('load', () => {
+    scheduleSideRecommendAlign();
+    const sidePanel = document.querySelector('.side-panel');
+    if (!sidePanel || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(scheduleSideRecommendAlign);
+    const episodesSection = sidePanel.querySelector('.video-section-side');
+    const infoRow = document.getElementById('videoInfoSideRow');
+    if (episodesSection) observer.observe(episodesSection);
+    if (infoRow) observer.observe(infoRow);
+});
 
-    function stopAnim() {
-        if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+// ==================== VIDEO PLAYER FUNCTION ====================
+function initVideoPlayer(containerId, videoIds) {
+    const container = document.getElementById(containerId);
+    if (!container) {
+        console.error('Container tidak ditemukan:', containerId);
+        return;
     }
-    function snapToNearest(currentScroll) {
-        var cards = slider.querySelectorAll(".comic-item");
-        if (!cards.length) return currentScroll;
-        var gap = parseInt(getComputedStyle(slider).gap) || 8;
-        var cardWidth = cards[0].offsetWidth + gap;
-        var index = Math.round(currentScroll / cardWidth);
-        return Math.max(0, Math.min(index * cardWidth, slider.scrollWidth - slider.clientWidth));
+    
+    if (!videoIds || !Array.isArray(videoIds) || videoIds.length === 0) {
+        console.error('videoIds harus berupa array yang berisi ID video');
+        container.innerHTML = '<div style="color:red;padding:20px;text-align:center">Error: Video IDs tidak ditemukan</div>';
+        return;
     }
-    function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
-    function easeOutQuart(t) { return 1 - Math.pow(1 - t, 4); }
-    function animateTo(target, duration, easing) {
-        stopAnim();
-        var start = slider.scrollLeft, diff = target - start, startTime = performance.now();
-        function step(now) {
-            var t = Math.min(1, (now - startTime) / duration);
-            slider.scrollLeft = start + diff * easing(t);
-            if (t < 1) rafId = requestAnimationFrame(step);
-            else rafId = null;
+    
+    console.log('Membuat daftar episode untuk ID:', videoIds);
+    container.innerHTML = '';
+    
+    let currentEpisode = -1;
+
+    const _effForEp = (typeof getEffectiveLink === 'function' && getEffectiveLink()) || (window.location.pathname.split('/').pop() || 'index');
+    const storageKey = 'vh_ep_' + _effForEp;
+    const savedEpisode = sessionStorage.getItem(storageKey);
+    if (savedEpisode !== null) {
+        const parsed = parseInt(savedEpisode, 10);
+        if (!isNaN(parsed) && parsed >= 0 && parsed < videoIds.length) {
+            currentEpisode = parsed;
         }
-        rafId = requestAnimationFrame(step);
     }
-    function release(e) {
+    
+    let posterUrl = '';
+    let autoTitle = (typeof getAutoTitleFromFileName === 'function') ? getAutoTitleFromFileName() : '';
+    const currentFileName = (typeof getEffectiveLink === 'function' && getEffectiveLink()) || decodeURIComponent(window.location.pathname.split('/').pop());
+    let posterMatch = allVideos.find(v => {
+        const vLink = (v.link || "").trim();
+        return vLink === currentFileName ||
+               vLink === currentFileName.replace('.html', '') + '.html' ||
+               vLink === currentFileName.replace('.html', '');
+    });
+    if (!posterMatch) posterMatch = allVideos.find(v => titleMatches(v.title, autoTitle));
+    if (!posterMatch && window.CURRENT_TITLE) posterMatch = allVideos.find(v => titleMatches(v.title, window.CURRENT_TITLE));
+    if (posterMatch) posterUrl = posterMatch.image || '';
+    if (posterMatch && posterMatch.title) window.SELECTED_VIDEO_TITLE = posterMatch.title;
+
+    const getEpisodeImage = (index) => (window.EPISODE_IMAGES && window.EPISODE_IMAGES[index])
+        ? window.EPISODE_IMAGES[index]
+        : posterUrl;
+    
+    const episodeCollapseState = {};
+
+    function setSidePanelVisible(visible) {
+        const sidePanelEl = document.querySelector('.side-panel');
+        if (sidePanelEl) sidePanelEl.classList.toggle('is-visible', visible);
+        const layoutEl = document.querySelector('.video-layout');
+        if (layoutEl) layoutEl.classList.toggle('side-panel-hidden', !visible);
+        scheduleSideRecommendAlign();
+    }
+
+    function setupEpisodeShowMore(target) {
+        const isSide = target.id === 'sideepisodeButtons';
+        const p = isSide ? 'sideepisode-' : 'episode-';
+        const btn = document.querySelector(`.${p}show-more-btn[data-target="${target.id}"]`);
+        const wrap = btn ? btn.closest(`.${p}show-more-wrap`) : null;
+        if (!btn) return;
+
+        const getCols = () => {
+            const w = window.innerWidth;
+            if (w >= 1401) return 3;
+            if (w >= 601) return 2;
+            return 1;
+        };
+        const getCollapsedHeight = () => {
+            const items = Array.from(target.querySelectorAll(`.${p}item`));
+            const limit = target.id === 'sideepisodeButtons' ? getCols() * 4 : getCols() * 2; // 4 rows for side
+            if (!items.length) return 0;
+            const visible = items.slice(0, limit);
+            const gridRect = target.getBoundingClientRect();
+            let maxBottom = 0;
+            visible.forEach(it => {
+                const r = it.getBoundingClientRect();
+                maxBottom = Math.max(maxBottom, r.bottom - gridRect.top);
+            });
+            const cs = getComputedStyle(target);
+            const pb = parseFloat(cs.paddingBottom) || 0;
+            return Math.ceil(maxBottom + pb);
+        };
+        const setGridHeight = (expanded, animate = true) => {
+            const full = target.scrollHeight;
+            if (!animate) {
+                target.style.transition = 'none';
+                target.style.maxHeight = expanded ? 'none' : getCollapsedHeight() + 'px';
+                target.offsetHeight;
+                target.style.transition = 'max-height 0.35s ease';
+                return;
+            }
+            if (expanded) {
+                const start = target.getBoundingClientRect().height;
+                target.style.maxHeight = start + 'px';
+                target.offsetHeight;
+                target.style.maxHeight = full + 'px';
+                const onEnd = (e) => {
+                    if (e.propertyName !== 'max-height') return;
+                    target.style.maxHeight = 'none';
+                    target.removeEventListener('transitionend', onEnd);
+                };
+                target.addEventListener('transitionend', onEnd);
+            } else {
+                const start = target.getBoundingClientRect().height;
+                target.style.maxHeight = start + 'px';
+                target.offsetHeight;
+                target.style.maxHeight = getCollapsedHeight() + 'px';
+            }
+        };
+        const apply = (animate = false) => {
+            const items = target.querySelectorAll(`.${p}item`);
+            const limit = getCols() * 2;
+            if (target.id === 'sideepisodeButtons') {
+                target.style.maxHeight = '500px';
+                target.style.overflowY = 'auto';
+                btn.style.display = 'none';
+                if (wrap) wrap.style.display = 'none';
+                return;
+            }
+            // Jangan hitung tinggi saat container masih tersembunyi,
+            // karena hasilnya bisa 0px dan membuat daftar episode tidak terlihat.
+            if (target.offsetParent === null) return;
+            if (items.length <= limit) {
+                target.style.maxHeight = 'none';
+                btn.style.display = 'none';
+                btn.textContent = 'Show more';
+                if (wrap) wrap.classList.remove('is-collapsed');
+                return;
+            }
+            btn.style.display = 'inline-flex';
+            const expanded = episodeCollapseState[target.id] === true;
+            if (expanded) {
+                btn.textContent = 'Show less';
+                if (wrap) wrap.classList.remove('is-collapsed');
+                setGridHeight(true, animate);
+            } else {
+                btn.textContent = 'Show more';
+                if (wrap) wrap.classList.add('is-collapsed');
+                setGridHeight(false, animate);
+            }
+        };
+
+        if (episodeCollapseState[target.id] === undefined) episodeCollapseState[target.id] = false;
+        btn.onclick = () => {
+            episodeCollapseState[target.id] = !episodeCollapseState[target.id];
+            apply(true);
+        };
+        requestAnimationFrame(() => apply(false));
+        if (!target.dataset.collapseResizeBound) {
+            target.dataset.collapseResizeBound = '1';
+            window.addEventListener('resize', () => apply(false));
+        }
+    }
+
+    function renderEpisodeList() {
+        const episodeListContainer = document.getElementById('episodeListContainer');
+        const episodeButtons = document.getElementById('episodeButtons');
+        const episodeListContainer2 = document.getElementById('episodeListContainer2');
+        const episodeButtons2 = document.getElementById('episodeButtons2');
+        const sideepisodeButtons = document.getElementById('sideepisodeButtons');
+        const targets = [episodeButtons, episodeButtons2, sideepisodeButtons].filter(Boolean);
+
+        const rawEpScore = (posterMatch && posterMatch.rating && String(posterMatch.rating).trim()) ? String(posterMatch.rating).trim() : '';
+        const numericEpScore = rawEpScore ? parseFloat(rawEpScore) : NaN;
+        const epScore = !rawEpScore ? '-' : (isNaN(numericEpScore) ? rawEpScore : numericEpScore.toFixed(1));
+        const epSinopsis = (posterMatch && posterMatch.sinopsis && String(posterMatch.sinopsis).trim()) ? String(posterMatch.sinopsis).trim() : '';
+        
+        targets.forEach(target => {
+            const useActive = target.id === 'episodeButtons2' || target.id === 'sideepisodeButtons';
+            const p = target.id === 'sideepisodeButtons' ? 'sideepisode-' : 'episode-';
+            target.innerHTML = videoIds.map((_, index) => {
+                const num = (index + 1).toString().padStart(2, '0');
+                const episodeImg = (window.EPISODE_IMAGES && window.EPISODE_IMAGES[index]) ? window.EPISODE_IMAGES[index] : posterUrl;
+                const thumbHtml = episodeImg
+                    ? `<img class="${p}thumb" src="${escapeHtml(episodeImg)}" alt="Episode ${num}" loading="lazy">`
+                    : `<div class="${p}thumb ${p}thumb-placeholder"><i class="fa-solid fa-play"></i></div>`;
+                return `
+                    <div class="${p}item${useActive && index === currentEpisode ? ' active' : ''}" data-index="${index}">
+                        <span class="${p}badge">Ep${index + 1}</span>
+                        <div class="${p}row">
+                            <div class="${p}thumb-wrap">${thumbHtml}</div>
+                            <div class="${p}info">
+                                <div class="${p}info-top">
+                                    <div class="${p}item-title">Episode ${num}</div>
+                                    <div class="${p}item-score"><i class="fa-solid fa-star"></i> ${escapeHtml(epScore)}</div>
+                                </div>
+                                ${epSinopsis ? `<div class="${p}item-synopsis">${escapeHtml(epSinopsis)}</div>` : ''}
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            
+            target.querySelectorAll(`.${p}item`).forEach(item => {
+                item.addEventListener('click', () => {
+                    if (item.classList.contains('active')) return;
+                    currentEpisode = parseInt(item.getAttribute('data-index'), 10);
+                    renderEpisodeList();
+                    playEpisode(currentEpisode);
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                });
+            });
+
+            setupEpisodeShowMore(target);
+
+            // Side panel punya area scroll sendiri: pastikan episode aktif terlihat
+            if (target.id === 'sideepisodeButtons') {
+                requestAnimationFrame(() => {
+                    const activeEl = target.querySelector('.sideepisode-item.active');
+                    if (!activeEl) return;
+                    if (target.scrollHeight <= target.clientHeight) return;
+                    const contentTop = activeEl.getBoundingClientRect().top - target.getBoundingClientRect().top + target.scrollTop;
+                    const desired = contentTop - (target.clientHeight - activeEl.offsetHeight) / 2;
+                    const maxScroll = target.scrollHeight - target.clientHeight;
+                    target.scrollTop = Math.max(0, Math.min(desired, maxScroll));
+                });
+            }
+        });
+
+        document.querySelectorAll('.episode-list-title').forEach(el => {
+            el.textContent = `Episodes (${videoIds.length} total)`;
+        });
+
+        const sideTitle = document.querySelector('.sideepisode-list-title');
+        if (sideTitle) {
+            const shown = currentEpisode >= 0 ? currentEpisode + 1 : 1;
+            sideTitle.textContent = `Episode ${shown}/${videoIds.length}`;
+        }
+    }
+    
+    function playEpisode(index) {
+        sessionStorage.setItem(storageKey, String(index));
+        const sideTitleLive = document.querySelector('.sideepisode-list-title');
+        if (sideTitleLive) sideTitleLive.textContent = `Episode ${index + 1}/${videoIds.length}`;
+        const num = (index + 1).toString().padStart(2, '0');
+        const embedUrl = `https://abyssplayer.com/${videoIds[index]}`;
+        const fullTitle = (posterMatch && posterMatch.title) ? posterMatch.title : (window.SELECTED_VIDEO_TITLE || autoTitle || '');
+        if (typeof window.VH_hitWatch === 'function') window.VH_hitWatch(fullTitle);
+        const info2TitleText = document.querySelector('#videoInfoContainer2 .video-title-plain .vtp-text');
+        const info2TitleEp = document.querySelector('#videoInfoContainer2 .video-title-plain .vtp-ep');
+        if (info2TitleText) info2TitleText.textContent = fullTitle || 'Untitled';
+        if (info2TitleEp) info2TitleEp.textContent = ` - Episode ${index + 1}`;
+        const hasPrev = index > 0;
+        const hasNext = index < videoIds.length - 1;
+        const episodeImage = getEpisodeImage(index);
+        const wrapperBgStyle = episodeImage
+            ? ` style="background-image: url('${escapeHtml(episodeImage)}'); background-size: cover; background-position: center;"`
+            : '';
+        const posterHtml = episodeImage
+            ? `<div class="video-player-poster" title="Klik untuk memutar episode">
+                   <img src="${escapeHtml(episodeImage)}" alt="Episode ${num}" loading="lazy">
+                   <span class="video-player-poster-play"><i class="fa-solid fa-play"></i></span>
+               </div>`
+            : '';
+        container.innerHTML = `
+            <div class="episode-container">
+                <div class="video-player-wrapper"${wrapperBgStyle}>
+                    <div class="v-frame"${wrapperBgStyle}>
+                        <iframe 
+                            src="${embedUrl}" 
+                            allowfullscreen 
+                            loading="lazy"
+                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                        ></iframe>
+                    </div>
+                    ${posterHtml}
+                </div>
+                <div class="episode-nav">
+                    <button class="episode-nav-btn" id="epPrevBtn" ${hasPrev ? '' : 'disabled'}><i class="fa-solid fa-chevron-left"></i> Prev</button>
+                    <button class="episode-nav-btn episode-nav-center" id="epListBtn"><i class="fa-solid fa-list"></i> Daftar Episode</button>
+                    <button class="episode-nav-btn" id="epNextBtn" ${hasNext ? '' : 'disabled'}>Next <i class="fa-solid fa-chevron-right"></i></button>
+                </div>
+            </div>
+        `;
+        const epContainer = container.querySelector('.episode-container');
+        if (epContainer) epContainer.style.display = 'block';
+        setSidePanelVisible(true);
+
+        // Thumbnail episode tampil di depan player sampai tombol play ditekan.
+        // Tombol play kita memicu player agar langsung memutar.
+        const posterEl = container.querySelector('.video-player-poster');
+        if (posterEl) {
+            posterEl.addEventListener('click', (e) => {
+                if (e) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+                posterEl.classList.add('is-hidden');
+
+                const iframe = container.querySelector('.v-frame iframe');
+                if (!iframe) return;
+
+                // Coba beberapa format perintah play untuk player pihak ketiga
+                try {
+                    const target = iframe.contentWindow;
+                    target.postMessage('play', '*');
+                    target.postMessage(JSON.stringify({ event: 'command', func: 'playVideo', args: '' }), '*');
+                    target.postMessage({ type: 'play' }, '*');
+                } catch (err) {}
+
+                // Pastikan player dimuat ulang dengan autoplay
+                const autoplayUrl = `${embedUrl}${embedUrl.includes('?') ? '&' : '?'}autoplay=1`;
+                if (iframe.src !== autoplayUrl) iframe.src = autoplayUrl;
+            });
+        }
+
+        function showInitialView() {
+            sessionStorage.removeItem(storageKey);
+            if (epContainer) epContainer.style.display = 'none';
+            const infoV1 = document.getElementById('videoInfoContainer');
+            const listV1 = document.getElementById('episodeListContainer');
+            const listV2 = document.getElementById('episodeListContainer2');
+            if (infoV1) infoV1.style.display = 'flex';
+            if (listV1) listV1.style.display = 'block';
+            const infoSideRow = document.getElementById('videoInfoSideRow');
+            if (infoSideRow) infoSideRow.classList.remove('is-visible');
+            if (listV2) listV2.style.display = 'none';
+            // Hitung ulang tinggi daftar episode setelah container terlihat kembali
+            const episodeButtonsV1 = document.getElementById('episodeButtons');
+            if (episodeButtonsV1) {
+                episodeButtonsV1.style.maxHeight = 'none';
+                setupEpisodeShowMore(episodeButtonsV1);
+            }
+            // Hapus penanda episode aktif karena player sedang disembunyikan
+            document.querySelectorAll('.episode-item.active, .sideepisode-item.active')
+                .forEach(el => el.classList.remove('active'));
+            const sideTitleReset = document.querySelector('.sideepisode-list-title');
+            if (sideTitleReset) sideTitleReset.textContent = `Episode 1/${videoIds.length}`;
+        }
+
+        const centerBtn = container.querySelector('.episode-nav-center');
+        if (centerBtn) centerBtn.addEventListener('click', () => {
+            setSidePanelVisible(false);
+            showInitialView();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        });
+
+        const prevBtn = document.getElementById('epPrevBtn');
+        const nextBtn = document.getElementById('epNextBtn');
+        if (prevBtn) prevBtn.addEventListener('click', () => {
+            if (index > 0) {
+                currentEpisode = index - 1;
+                renderEpisodeList();
+                playEpisode(currentEpisode);
+            }
+        });
+        if (nextBtn) nextBtn.addEventListener('click', () => {
+            if (index < videoIds.length - 1) {
+                currentEpisode = index + 1;
+                renderEpisodeList();
+                playEpisode(currentEpisode);
+            }
+        });
+
+        const infoV1 = document.getElementById('videoInfoContainer');
+        const listV1 = document.getElementById('episodeListContainer');
+        const listV2 = document.getElementById('episodeListContainer2');
+        if (infoV1) infoV1.style.display = 'none';
+        if (listV1) listV1.style.display = 'none';
+        const infoSideRow = document.getElementById('videoInfoSideRow');
+        if (infoSideRow) infoSideRow.classList.add('is-visible');
+        if (listV2) listV2.style.display = 'block';
+        // .video-section-side (sideepisodeListContainer) sengaja TIDAK disembunyikan,
+        // supaya daftar episode di side panel tetap tampil.
+    }
+    
+    // diekspos supaya tombol "Watch Ep 1" bisa memutar episode pertama
+    window.VH_playEpisode = playEpisode;
+
+    // Pastikan side panel hanya berisi sideepisodeListContainer (buang sisa side-tabs/side-block lama)
+    const sidePanelEl = document.querySelector('.side-panel');
+    if (sidePanelEl) {
+        const injectedStyle = document.getElementById('side-panel-style');
+        if (injectedStyle) injectedStyle.remove();
+        sidePanelEl.querySelectorAll('.side-tabs, .side-block').forEach(el => el.remove());
+        const sideSection = sidePanelEl.querySelector('.video-section-side');
+        if (sideSection) {
+            sideSection.style.display = '';
+            sideSection.style.removeProperty('display');
+        }
+    }
+
+    renderEpisodeList();
+    
+    if (currentEpisode >= 0) {
+        playEpisode(currentEpisode);
+    }
+    
+    console.log('Daftar episode selesai, jumlah episode:', videoIds.length);
+}
+
+// ==================== KONSTANTA ====================
+// LOCALHOST - karena file ini di dalam folder p/
+const DATA_URL = "daftar.json";
+const DATA_VIDEO_URL = "id-video.json";
+const DATA_VIDEO_FALLBACK = "video-data.json";
+// Multi-file kayak comichen: daftar..daftar5 + id-video..id-video5 (yang belum ada = kosong)
+const DATA_FILES = ["daftar.json", "daftar2.json", "daftar3.json", "daftar4.json", "daftar5.json"];
+const DATA_VIDEO_FILES = ["id-video.json", "id-video2.json", "id-video3.json", "id-video4.json", "id-video5.json", "video-data.json"];
+const BASE_URL = "";
+const BASE_PAGE = "base.html";
+const HOME_URL = "../index.html";
+const COMIC_URL = "https://allyoulikecomic.pages.dev/";
+const VIDEO34_URL = "../comingsoon.html";
+const SEARCH_PAGE_URL = "../search.html";
+
+let videoDataMap = {};
+function getLinkParam() {
+    try {
+        const p = new URLSearchParams(window.location.search);
+        return p.get('link') || p.get('title') || p.get('v');
+    } catch(e) { return null; }
+}
+function stripHtmlExt(s) {
+    if (!s) return s;
+    return String(s).replace(/\.html$/i, '');
+}
+function buildVideoUrl(link) {
+    if (!link) return BASE_PAGE;
+    if (link.startsWith('http')) return link;
+    // Pretty URL: /p/Judul (tanpa .html, tanpa base.html?link=)
+    return encodeURIComponent(stripHtmlExt(link));
+}
+function getEffectiveLink() {
+    const lp = getLinkParam();
+    if (lp) return lp;
+    try {
+        const fn = decodeURIComponent(window.location.pathname.split('/').pop() || '');
+        if (!fn || fn === '') return null;
+        const low = fn.toLowerCase();
+        // abaikan file asli
+        if (['base.html','daftar.json','id-video.json','video-data.json','main.js','header.html','footer.html','topbanner.html','middlebanner.html','bottombanner.html','sosialbar.html'].includes(low)) return null;
+        return fn;
+    } catch(e) {}
+    return null;
+}
+function findVideoByLink(effectiveLink) {
+    if (!effectiveLink || !allVideos.length) return null;
+    const dec = (() => { try { return decodeURIComponent(effectiveLink); } catch(e){ return effectiveLink; } })();
+    const candidates = [effectiveLink, dec];
+    // tambah / hapus .html biar cocok dua-duanya
+    const extra = [];
+    candidates.forEach(c => {
+        extra.push(c);
+        if (/\.html$/i.test(c)) extra.push(stripHtmlExt(c));
+        else extra.push(c + '.html');
+    });
+    for (const cand of extra) {
+        const found = allVideos.find(v => {
+            const vl = (v.link || '').trim();
+            return vl === cand || vl.toLowerCase() === String(cand).toLowerCase();
+        });
+        if (found) return found;
+    }
+    return null;
+}
+function getVideoDataEntry(linkKey) {
+    if (!linkKey || !videoDataMap) return null;
+    if (videoDataMap[linkKey]) return videoDataMap[linkKey];
+    try {
+        const dec = decodeURIComponent(linkKey);
+        if (videoDataMap[dec]) return videoDataMap[dec];
+    } catch(e) {}
+    if (/\.html$/i.test(linkKey)) {
+        const s = stripHtmlExt(linkKey);
+        if (videoDataMap[s]) return videoDataMap[s];
+    } else {
+        if (videoDataMap[linkKey + '.html']) return videoDataMap[linkKey + '.html'];
+    }
+    return null;
+}
+
+let allVideos = [];
+let selectedVideo = null;
+
+// ==================== FUNGSI UTILITY ====================
+function escapeHtml(str) { 
+    if (!str) return ''; 
+    return str.replace(/[&<>]/g, m => m === '&' ? '&amp;' : m === '<' ? '&lt;' : m === '>' ? '&gt;' : m); 
+}
+
+function goHome() { window.location.href = HOME_URL; }
+function goComic() { window.location.href = COMIC_URL; }
+function openVideo34() { window.open(VIDEO34_URL, '_blank'); }
+function goToSearchPage(query) { 
+    if (query.trim()) window.location.href = `${SEARCH_PAGE_URL}?q=${encodeURIComponent(query.trim())}`; 
+}
+function filterByGenre(genre) { window.location.href = `${HOME_URL}?genre=${encodeURIComponent(genre)}`; }
+
+function getRandomVideo() { 
+    if (!allVideos.length) return; 
+    const randomItem = allVideos[Math.floor(Math.random() * allVideos.length)]; 
+    window.open(buildVideoUrl(randomItem.link), '_blank'); 
+}
+
+// ==================== PENCOCOKAN JUDUL (TAHAN BEDA TANDA BACA) ====================
+function titleMatches(videoTitle, queryTitle) {
+    if (!videoTitle) return false;
+    if (videoTitle.toLowerCase().includes(queryTitle.toLowerCase())) return true;
+    const normalize = (s) => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    const clean = (n) => n
+        .replace(/gyaru/g, 'gal')
+        .replace(/ananii/g, 'ananie')
+        .replace(/(ova|sub|eng|subeng|theanimation|episode|season|subindonesia|batch)+$/g, '');
+    const v = clean(normalize(videoTitle));
+    const q = clean(normalize(queryTitle));
+    return q !== '' && (v.includes(q) || q.includes(v));
+}
+
+// ==================== FUNGSI OTOMATIS AMBIL JUDUL DARI NAMA FILE ====================
+function getAutoTitleFromFileName() {
+    const fileName = window.location.pathname.split('/').pop();
+    let titleFromFileName = fileName.replace('.html', '').replace(/%20/g, ' ').replace(/\+/g, ' ');
+    titleFromFileName = decodeURIComponent(titleFromFileName);
+    return titleFromFileName;
+}
+
+// ==================== FUNGSI REKOMENDASI BERDASARKAN GENRE (BARU, TANPA CACHE) ====================
+function getGenreRecommendations(videos, currentVideo, count = 12, minSameGenre = 1, excludeLinks = []) {
+    // TIDAK PAKAI CACHE, selalu generate baru setiap load
+    
+    if (excludeLinks && excludeLinks.length > 0) {
+        videos = videos.filter(v => !excludeLinks.includes(v.link));
+    }
+    
+    if (!currentVideo || !currentVideo.genre || currentVideo.genre.trim() === '') {
+        // Jika tidak ada genre, random saja
+        let randomVideos = videos.filter(v => v.title !== currentVideo?.title);
+        for (let i = randomVideos.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [randomVideos[i], randomVideos[j]] = [randomVideos[j], randomVideos[i]];
+        }
+        return randomVideos.slice(0, count);
+    }
+    
+    // Ambil genre dari video saat ini
+    const currentGenres = currentVideo.genre.split(',').map(g => g.trim().toLowerCase());
+    
+    // Cari video dengan genre yang sama (prioritas utama)
+    let sameGenreVideos = videos.filter(v => {
+        if (v.title === currentVideo.title) return false;
+        if (!v.genre) return false;
+        const videoGenres = v.genre.split(',').map(g => g.trim().toLowerCase());
+        const matchCount = currentGenres.filter(g => videoGenres.includes(g)).length;
+        return matchCount >= minSameGenre;
+    });
+    
+    // Urutkan berdasarkan jumlah genre yang cocok (tertinggi dulu), lalu acak dalam grup yang sama
+    sameGenreVideos = sameGenreVideos.map(v => {
+        const videoGenres = v.genre.split(',').map(g => g.trim().toLowerCase());
+        const matchCount = currentGenres.filter(g => videoGenres.includes(g)).length;
+        return { video: v, matchCount };
+    });
+    sameGenreVideos.sort((a, b) => {
+        if (a.matchCount !== b.matchCount) return b.matchCount - a.matchCount;
+        return Math.random() - 0.5;
+    });
+    sameGenreVideos = sameGenreVideos.map(x => x.video);
+    
+    // Jika kurang dari count, tambahkan video random lainnya
+    if (sameGenreVideos.length < count) {
+        const otherVideos = videos.filter(v => 
+            v.title !== currentVideo.title && 
+            !sameGenreVideos.some(existing => existing.title === v.title)
+        );
+        
+        // Acak video lainnya
+        for (let i = otherVideos.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [otherVideos[i], otherVideos[j]] = [otherVideos[j], otherVideos[i]];
+        }
+        
+        const needed = count - sameGenreVideos.length;
+        sameGenreVideos = [...sameGenreVideos, ...otherVideos.slice(0, needed)];
+    }
+    
+    return sameGenreVideos.slice(0, count);
+}
+
+// ==================== RENDER SLIDER ====================
+function renderSlider(trackId, videos, isNewUpdate = false) {
+    const track = document.getElementById(trackId);
+    if (!track) return;
+    if (videos.length === 0) { 
+        track.innerHTML = '<div style="padding:20px;text-align:center">Tidak ada video</div>'; 
+        return; 
+    }
+    track.innerHTML = '';
+    videos.forEach((video) => {
+        const link = buildVideoUrl(video.link);
+        const imgUrl = video.image || 'https://placehold.co/400x225/222/fff?text=No+Image';
+        const title = video.title || 'Untitled';
+        const newBadge = isNewUpdate ? '<span class="badge-new">NEW</span>' : '';
+        track.innerHTML += `
+            <div class="slider-item" data-url="${link}">
+                <div class="slider-thumb">
+                    <img src="${imgUrl}" loading="lazy" onerror="this.src='https://placehold.co/400x225/222/fff?text=Error'">
+                    <div class="slider-play-overlay"><i class="fa-solid fa-play"></i></div>
+                    ${newBadge}
+                </div>
+                <div class="title-post">${escapeHtml(title)}</div>
+            </div>
+        `;
+    });
+    document.querySelectorAll(`#${trackId} .slider-item`).forEach(item => {
+        item.addEventListener('click', () => { 
+            const url = item.getAttribute('data-url'); 
+            if(url) window.open(url, '_blank'); 
+        });
+    });
+}
+
+function createSlider(trackId, prevBtnId, nextBtnId) {
+    let currentIdx = 0;
+    const track = document.getElementById(trackId);
+    if (!track) return;
+    
+    function updateDimensions() {
+        const itemsList = document.querySelectorAll(`#${trackId} .slider-item`);
+        if (itemsList.length === 0) return;
+        let visibleColumns = 4;
+        if (window.innerWidth <= 600) visibleColumns = 2;
+        else if (window.innerWidth <= 900) visibleColumns = 3;
+        let maxIndex = Math.max(0, itemsList.length - visibleColumns);
+        if (currentIdx > maxIndex) currentIdx = maxIndex;
+        if (currentIdx < 0) currentIdx = 0;
+        const itemWidth = itemsList[0].offsetWidth;
+        const gap = 15;
+        track.style.transform = `translateX(-${currentIdx * (itemWidth + gap)}px)`;
+        const prevBtn = document.getElementById(prevBtnId);
+        const nextBtn = document.getElementById(nextBtnId);
+        if (prevBtn) prevBtn.disabled = (currentIdx === 0);
+        if (nextBtn) nextBtn.disabled = (currentIdx === maxIndex || maxIndex === 0);
+    }
+    
+    function moveSlide(direction) {
+        const itemsList = document.querySelectorAll(`#${trackId} .slider-item`);
+        if (itemsList.length === 0) return;
+        let visibleColumns = 4;
+        if (window.innerWidth <= 600) visibleColumns = 2;
+        else if (window.innerWidth <= 900) visibleColumns = 3;
+        let maxIndex = Math.max(0, itemsList.length - visibleColumns);
+        currentIdx += direction;
+        if (currentIdx < 0) currentIdx = 0;
+        if (currentIdx > maxIndex) currentIdx = maxIndex;
+        const itemWidth = itemsList[0].offsetWidth;
+        const gap = 15;
+        track.style.transform = `translateX(-${currentIdx * (itemWidth + gap)}px)`;
+        const prevBtn = document.getElementById(prevBtnId);
+        const nextBtn = document.getElementById(nextBtnId);
+        if (prevBtn) prevBtn.disabled = (currentIdx === 0);
+        if (nextBtn) nextBtn.disabled = (currentIdx === maxIndex || maxIndex === 0);
+    }
+    
+    const prevBtn = document.getElementById(prevBtnId);
+    const nextBtn = document.getElementById(nextBtnId);
+    if (prevBtn) prevBtn.onclick = () => moveSlide(-1);
+    if (nextBtn) nextBtn.onclick = () => moveSlide(1);
+    window.addEventListener('resize', updateDimensions);
+    updateDimensions();
+}
+
+// ==================== DRAG-TO-SCROLL UNTUK SLIDER GRID ====================
+function enableSliderDrag(slider) {
+    if (!slider) return;
+    slider.style.touchAction = 'pan-x pan-y';
+    let isDown = false;
+    let startX = 0;
+    let scrollLeft = 0;
+    let hasDragged = false;
+    let lastX = 0;
+    let lastTime = 0;
+    let velocity = 0;
+    let rafId = null;
+
+    const stopAnim = () => {
+        if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+        }
+    };
+
+    const snapToNearest = (currentScroll) => {
+        const cards = slider.querySelectorAll('.video-item');
+        if (!cards.length) return currentScroll;
+        const gap = parseInt(getComputedStyle(slider).gap) || 5;
+        const cardWidth = cards[0].offsetWidth + gap;
+        const index = Math.round(currentScroll / cardWidth);
+        return Math.max(0, Math.min(index * cardWidth, slider.scrollWidth - slider.clientWidth));
+    };
+
+    const animateTo = (target, duration, easing) => {
+        stopAnim();
+        const start = slider.scrollLeft;
+        const diff = target - start;
+        const startTime = performance.now();
+        const step = (now) => {
+            const t = Math.min(1, (now - startTime) / duration);
+            const eased = easing(t);
+            slider.scrollLeft = start + diff * eased;
+            if (t < 1) {
+                rafId = requestAnimationFrame(step);
+            } else {
+                rafId = null;
+                slider.scrollLeft = target;
+            }
+        };
+        rafId = requestAnimationFrame(step);
+    };
+
+    const easeOutCubic = (t) => 1 - Math.pow(1 - t, 3);
+    const easeOutQuart = (t) => 1 - Math.pow(1 - t, 4);
+
+    const release = (e) => {
         if (!isDown) return;
         isDown = false;
-        slider.style.cursor = "grab";
+        slider.style.cursor = 'grab';
         if (slider.releasePointerCapture) {
             try { slider.releasePointerCapture(e.pointerId); } catch (err) {}
         }
-        var now = performance.now(), dt = now - lastTime;
-        velocity = dt > 0 ? (slider.scrollLeft - lastX) / dt * 16.7 : 0;
-        if (hasDragged && Math.abs(velocity) > 0.5) {
-            var target = Math.max(0, Math.min(slider.scrollLeft - velocity * 12, slider.scrollWidth - slider.clientWidth));
-            var snap = snapToNearest(target);
-            animateTo(snap, Math.min(700, 350 + Math.abs(snap - slider.scrollLeft) * 0.35), easeOutQuart);
-        } else if (hasDragged) {
-            animateTo(snapToNearest(slider.scrollLeft), 300, easeOutCubic);
-        }
-    }
 
-    slider.addEventListener("pointerdown", function(e) {
-        if (e.pointerType === "mouse" && e.button !== 0) return;
+        const now = performance.now();
+        const dt = now - lastTime;
+        if (dt > 0) velocity = (slider.scrollLeft - lastX) / dt * 16.7;
+        else velocity = 0;
+
+        if (hasDragged && Math.abs(velocity) > 0.5) {
+            let target = slider.scrollLeft - velocity * 12;
+            target = Math.max(0, Math.min(target, slider.scrollWidth - slider.clientWidth));
+            const snap = snapToNearest(target);
+            const dist = Math.abs(snap - slider.scrollLeft);
+            const duration = Math.min(700, 350 + dist * 0.35);
+            animateTo(snap, duration, easeOutQuart);
+        } else if (hasDragged) {
+            const snap = snapToNearest(slider.scrollLeft);
+            animateTo(snap, 300, easeOutCubic);
+        }
+    };
+
+    slider.addEventListener('pointerdown', (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
         stopAnim();
         isDown = true;
         hasDragged = false;
         velocity = 0;
+        e.preventDefault();
         startX = e.pageX - slider.offsetLeft;
-        scrollLeftPos = slider.scrollLeft;
+        scrollLeft = slider.scrollLeft;
         lastX = slider.scrollLeft;
         lastTime = performance.now();
-        slider.style.cursor = "grabbing";
+        slider.style.cursor = 'grabbing';
         if (slider.setPointerCapture) {
             try { slider.setPointerCapture(e.pointerId); } catch (err) {}
         }
     });
-    slider.addEventListener("pointermove", function(e) {
+
+    slider.addEventListener('pointermove', (e) => {
         if (!isDown) return;
-        var walk = (e.pageX - slider.offsetLeft) - startX;
+        e.preventDefault();
+        const x = e.pageX - slider.offsetLeft;
+        const walk = x - startX;
         if (Math.abs(walk) > 5) hasDragged = true;
-        slider.scrollLeft = scrollLeftPos - walk;
-        var now = performance.now(), dt = now - lastTime;
-        if (dt > 0) velocity = ((slider.scrollLeft - lastX) / dt) * 16.7;
+        slider.scrollLeft = scrollLeft - walk;
+
+        const now = performance.now();
+        const dt = now - lastTime;
+        if (dt > 0) {
+            velocity = ((slider.scrollLeft - lastX) / dt) * 16.7;
+        }
         lastX = slider.scrollLeft;
         lastTime = now;
     });
-    slider.addEventListener("dragstart", function(e) { e.preventDefault(); });
-    slider.addEventListener("pointerup", release);
-    slider.addEventListener("pointercancel", release);
-    slider.addEventListener("pointerleave", function(e) {
-        if (isDown && e.pointerType === "mouse") release(e);
+
+    slider.addEventListener('dragstart', (e) => e.preventDefault());
+    slider.addEventListener('pointerup', release);
+    slider.addEventListener('pointercancel', release);
+    slider.addEventListener('pointerleave', (e) => {
+        if (isDown && e.pointerType === 'mouse') {
+            release(e);
+        }
     });
-    // Klik kartu: target klik sering jatuh ke wadah (pointer capture),
-    // jadi cari kartu di bawah titik sentuh lalu navigasi manual.
-    // Habis drag: klik dibatalkan biar tidak nyasar buka komik.
-    slider.addEventListener("click", function(e) {
+
+    slider.addEventListener('click', (e) => {
         if (hasDragged) {
             e.preventDefault();
             e.stopPropagation();
             hasDragged = false;
             return;
         }
-        var el = null;
-        try { el = document.elementFromPoint(e.clientX, e.clientY); } catch (err) {}
-        var card = (el && el.closest) ? el.closest(".comic-item") : null;
-        var link = card ? card.querySelector("a[href]") : null;
-        if (link && link.href) {
-            e.preventDefault();
-            e.stopPropagation();
-            window.location.href = link.href;
+        const el = document.elementFromPoint(e.clientX, e.clientY);
+        const card = el ? el.closest('.video-item') : null;
+        if (card) {
+            const url = card.getAttribute('data-url');
+            if (url) {
+                e.preventDefault();
+                e.stopPropagation();
+                window.open(url, '_blank');
+            }
         }
         hasDragged = false;
     }, true);
 }
 
-// ========= NAVIGATION FUNCTIONS =========
-function showRandomComic() {
-    if (allPages.length === 0) return;
-    let otherPages = allPages.filter(item => item.title !== currentPageTitle);
-    if (otherPages.length === 0) otherPages = allPages;
-    const randomIndex = Math.floor(Math.random() * otherPages.length);
-    const randomItem = otherPages[randomIndex];
-    const link = randomItem.link.startsWith('http') ? randomItem.link : BASE_URL + randomItem.link;
-    window.location.href = link;
-}
-
-function openVideoSite() {
-    window.open(VIDEO_URL, '_blank');
-}
-
-function goToSearchPage(query) {
-    if (query && query.trim()) {
-        window.location.href = `${SEARCH_PAGE_URL}?q=${encodeURIComponent(query.trim())}`;
-    } else {
-        window.location.href = SEARCH_PAGE_URL;
+// ==================== RENDER VIDEO GRID (seperti index) ====================
+function renderVideoGrid(videos, gridId, isNewUpdate = false, prefix = 'similar') {
+    const grid = document.getElementById(gridId);
+    if (!grid) return;
+    if (videos.length === 0) {
+        grid.innerHTML = '<div style="padding:20px;text-align:center">Tidak ada video</div>';
+        return;
     }
-}
-
-// ========= UTILITY FUNCTIONS =========
-function escapeHtml(str) { 
-    if (!str) return ''; 
-    return str.replace(/[&<>]/g, function(m){ 
-        if(m==='&') return '&amp;'; 
-        if(m==='<') return '&lt;'; 
-        if(m==='>') return '&gt;'; 
-        return m;
-    }); 
-}
-
-// ========= LOAD DATA FROM JSON =========
-async function loadData() {
-    try {
-        const allItems = await fetchAllPages();
-        
-        const uniquePages = [];
-        const seenTitles = new Set();
-        for (const page of allItems) {
-            if (page.lengkap !== 'yes') continue;
-            const t = (page.title || '').trim();
-            if (t && seenTitles.has(t)) continue;
-            if (t) seenTitles.add(t);
-            uniquePages.push(page);
-        }
-        allPages = uniquePages;
-        flushCatalogWaiters();
-        
-        allPages.sort((a, b) => {
-            if (!a.date && !b.date) return 0;
-            if (!a.date) return 1;
-            if (!b.date) return -1;
-            return new Date(b.date) - new Date(a.date);
-        });
-        
-        console.log('Total unique comics loaded:', allPages.length);
-        
-        updatePageTitleFromData(allPages);
-        
-        const titleSpan = document.getElementById('pageTitleNumber');
-        currentPageTitle = titleSpan ? titleSpan.innerText.trim() : '';
-        console.log('Current page title:', currentPageTitle);
-        
-        renderMoreLikeThis();
-        
-    } catch (error) {
-        console.error('Error:', error);
-        const comicId = getComicIdFromUrl();
-        document.getElementById('pageTitleNumber').textContent = `#${comicId}`;
-        currentPageTitle = `#${comicId}`;
-        flushCatalogWaiters();
-        if (window.refreshComicCounts) window.refreshComicCounts();
-    }
-}
-
-// ========= EVENT LISTENERS (DIPERBAIKI DENGAN EVENT DELEGATION) =========
-function setupEventListeners() {
-    // EVENT DELEGATION - untuk elemen yang dimuat secara dinamis
-    document.body.addEventListener('click', function(e) {
-        // Home button
-        if (e.target.closest('#navHome')) {
-            e.preventDefault();
-            window.location.href = HOME_URL;
-        }
-        
-        // Random button
-        if (e.target.closest('#navRandom')) {
-            e.preventDefault();
-            if (allPages.length > 0) showRandomComic();
-        }
-        
-        // Video button
-        if (e.target.closest('#navVideo')) {
-            e.preventDefault();
-            openVideoSite();
-        }
-        
-        // Logo click
-        if (e.target.closest('#logoClick')) {
-            window.location.href = HOME_URL;
-        }
-    });
-    
-    // SEARCH FUNCTIONALITY (event delegation - header dimuat dinamis)
-    document.body.addEventListener('click', function(e) {
-        if (e.target.closest('#searchBtnDesktop')) {
-            const input = document.getElementById('searchInputDesktop');
-            goToSearchPage(input ? input.value.trim() : '');
-        }
-        if (e.target.closest('#searchIconMobile')) {
-            const overlay = document.getElementById('mobileSearchOverlay');
-            const input = document.getElementById('searchInputMobile');
-            if (overlay) overlay.style.display = 'block';
-            if (input) setTimeout(() => input.focus(), 100);
-        }
-        if (e.target.closest('#closeSearchBtn')) {
-            const overlay = document.getElementById('mobileSearchOverlay');
-            const input = document.getElementById('searchInputMobile');
-            if (overlay) overlay.style.display = 'none';
-            if (input) input.value = '';
-        }
-        if (e.target.closest('#searchBtnMobile')) {
-            const overlay = document.getElementById('mobileSearchOverlay');
-            const input = document.getElementById('searchInputMobile');
-            const q = input ? input.value.trim() : '';
-            if (overlay) overlay.style.display = 'none';
-            if (q) goToSearchPage(q);
-        }
-        
-        // Dropdown click toggle
-        const dropContent = document.querySelector('.dropdown-content-click');
-        if (dropContent) {
-            if (e.target.closest('.dropbtn-click')) {
-                e.preventDefault();
-                dropContent.classList.toggle('show');
-            } else if (!dropContent.contains(e.target)) {
-                dropContent.classList.remove('show');
-            }
-        }
-    });
-    
-    document.body.addEventListener('keypress', function(e) {
-        if (e.key === 'Enter') {
-            if (e.target.closest && e.target.closest('#searchInputDesktop')) {
-                goToSearchPage(e.target.value.trim());
-            }
-            if (e.target.closest && e.target.closest('#searchInputMobile')) {
-                const overlay = document.getElementById('mobileSearchOverlay');
-                if (overlay) overlay.style.display = 'none';
-                const q = e.target.value.trim();
-                if (q) goToSearchPage(q);
-            }
-        }
-    });
-    
-    // Hamburger mobile nav + random mobile (DELEGASI).
-    // Header dimuat async via fetch, jadi getElementById langsung saat init
-    // sering dapat null (tombol mati selamanya). Delegasi di body jalan
-    // kapan pun header tiba, dan urutannya aman terhadap closer di bawah.
-    document.body.addEventListener('click', function(e) {
-        var nav = document.getElementById('mobileNavOverlay');
-        if (!nav) return;
-        if (e.target.closest && e.target.closest('#hamburgerMenu')) {
-            e.preventDefault();
-            nav.classList.toggle('show');
-            return;
-        }
-        if (e.target.closest && e.target.closest('#navRandomMobile')) {
-            e.preventDefault();
-            nav.classList.remove('show');
-            if (allPages.length > 0) showRandomComic();
-            return;
-        }
-        var ham = document.getElementById('hamburgerMenu');
-        if (ham && !ham.contains(e.target) && !nav.contains(e.target)) {
-            nav.classList.remove('show');
-        }
-    });
-}
-
-// ========= KEYBOARD SHORTCUTS =========
-document.addEventListener('keydown', function(e) {
-    if (document.getElementById('manga-reader').style.display !== 'flex') return;
-    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-    const k = e.key;
-    const lower = typeof k === 'string' ? k.toLowerCase() : '';
-
-    if (lower === 'w' || k === 'ArrowUp') {
-        e.preventDefault();
-        scrollReader(-1, e.shiftKey);
-    } else if (lower === 's' || k === 'ArrowDown') {
-        e.preventDefault();
-        scrollReader(1, e.shiftKey);
-    } else if (lower === 'a' || k === 'ArrowLeft') {
-        e.preventDefault();
-        if (e.shiftKey) {
-            currentIndex = Math.max(0, currentIndex - 3);
-            showCurrentPage();
-        } else {
-            prevPage();
-        }
-    } else if (lower === 'd' || k === 'ArrowRight') {
-        e.preventDefault();
-        if (e.shiftKey) {
-            currentIndex = Math.min(currentImages.length - 1, currentIndex + 3);
-            showCurrentPage();
-        } else {
-            nextPage();
-        }
-    } else if (lower === 'f') {
-        e.preventDefault();
-        toggleImageScaling();
-    } else if (k === '+' || k === '=') {
-        e.preventDefault();
-        zoomIn();
-    } else if (k === '-' || k === '_') {
-        e.preventDefault();
-        zoomOut();
-    } else if (k === 'Escape') {
-        e.preventDefault();
-        closeReader();
-    }
-});
-// ========= INFOKOMIK AUTO INIT =========
-function ensureInfoContainer() {
-    if (document.getElementById('infocomic-container')) return;
-    const gallery = document.getElementById('comic-gallery');
-    if (!gallery) return;
-    
-    const container = document.createElement('div');
-    container.className = 'infocomic-container';
-    container.id = 'infocomic-container';
-    container.innerHTML = `
-      <div class="info-image">
-        <img id="info-cover" src="https://placehold.co/200x300?text=No+Image" alt="Cover" loading="lazy">
-        <div class="action-buttons" style="margin-top:10px; display:flex; flex-direction:column; gap:8px; width:100%;">
-            <div style="display:flex; gap:8px; width:100%;">
-                <button class="gallery-btn" id="like-btn" style="background:#1877f2; flex:1; margin:0; padding:8px; font-size:14px; box-sizing:border-box; transition: background 0.3s;"><i class="fa-regular fa-thumbs-up"></i> <span class="like-count" style="background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:10px; margin-left:4px; font-size:12px;">0</span></button>
-                <button class="gallery-btn" id="favorite-btn" style="background:#ff3b6f; flex:1; margin:0; padding:8px; font-size:14px; box-sizing:border-box;"><i class="fa-solid fa-heart"></i> Favorite</button>
-            </div>
-            <div class="share-container" style="display:flex; align-items:center; justify-content:space-between; margin-top:2px; width:100%; box-sizing:border-box;">
-                <span class="share-label" style="color:#aaa; font-weight:bold; font-size:14px;">Share <span id="share-count">0</span></span>
-                <div class="share-buttons" style="display:flex; gap:6px;">
-                    <a href="#" id="share-facebook" target="_blank" rel="noopener" class="share-btn facebook"><i class="fab fa-facebook-f"></i></a>
-                    <a href="#" id="share-x" target="_blank" rel="noopener" class="share-btn x"><i class="fab fa-x-twitter"></i></a>
-                    <a href="#" id="share-telegram" target="_blank" rel="noopener" class="share-btn telegram"><i class="fab fa-telegram-plane"></i></a>
-                    <button type="button" class="share-btn copy" onclick="copyLink()"><i class="fas fa-copy"></i></button>
+    grid.innerHTML = '';
+    const itemClass = prefix === 'similar' ? 'video-item' : `${prefix}-item`;
+    videos.forEach((video, idx) => {
+        const link = buildVideoUrl(video.link);
+        const imgUrl = video.image || 'https://placehold.co/300x450?text=Video+Thumb';
+        const title = video.title || 'Untitled Video';
+        const ratingText = (video.rating && video.rating.trim())
+            ? (() => {
+                const r = parseFloat(video.rating.trim());
+                return isNaN(r) ? video.rating.trim() : r.toFixed(1);
+            })()
+            : '-';
+        const synopsisText = (video.sinopsis && String(video.sinopsis).trim()) ? String(video.sinopsis).trim() : '';
+        const synopsisHtml = synopsisText ? `<div class="${prefix}-synopsis">${escapeHtml(synopsisText)}</div>` : '';
+        const yearMatch = String(video['First air date'] || '').match(/\b(\d{4})\b/);
+        const yearText = yearMatch ? yearMatch[1] : '';
+        const episodeRaw = String(video.episode || '').trim();
+        const episodeText = episodeRaw ? `${episodeRaw} Episodes` : '';
+        const metaParts = [yearText, episodeText].filter(Boolean);
+        const metaHtml = metaParts.length
+            ? `<div class="${prefix}-meta">${metaParts.map(part => `<span>${escapeHtml(part)}</span>`).join('')}</div>`
+            : '';
+        // Recommend hanya menampilkan thumbnail (tanpa wrapper info)
+        const infoHtml = prefix === 'recommend' ? '' : `
+                    <div class="${prefix}-info">
+                        <div class="${prefix}-info-top">
+                            <div class="${prefix}-title">${escapeHtml(title)}</div>
+                            <div class="${prefix}-score"><i class="fa-solid fa-star"></i> ${escapeHtml(ratingText)}</div>
+                        </div>
+                        ${synopsisHtml}
+                        ${metaHtml}
+                    </div>
+                `;
+        grid.innerHTML += `
+            <div class="${itemClass}" data-url="${link}">
+                <div class="${prefix}-row">
+                    <div class="${prefix}-thumb-wrap">
+                        <img class="${prefix}-thumb" src="${escapeHtml(imgUrl)}" loading="lazy" draggable="false"
+                             onerror="this.src='https://placehold.co/300x450?text=Video+Unavailable'">
+                    </div>
+                    ${infoHtml}
                 </div>
             </div>
-        </div>
-      </div>
-      <div class="info-details">
-        <div class="info-item"><span class="info-value" id="info-title" style="font-size:18px;font-weight:700;">-</span></div>
-        <div class="info-item"><span class="info-value" id="info-code" style="cursor:pointer;color:#ffffff;">-</span></div>
-        <div class="info-item"><span class="info-label">Parodies:</span><span class="info-value" id="info-parodies">-</span></div>
-        <div class="info-item"><span class="info-label">Characters:</span><span class="info-value" id="info-characters">-</span></div>
-        <div class="info-item"><span class="info-label">Tags:</span><span class="info-value" id="info-tags">-</span></div>
-        <div class="info-item"><span class="info-label">Artists:</span><span class="info-value" id="info-artists">-</span></div>
-        <div class="info-item"><span class="info-label">Groups:</span><span class="info-value" id="info-groups">-</span></div>
-        <div class="info-item"><span class="info-label">Languages:</span><span class="info-value" id="info-languages">-</span></div>
-        <div class="info-item"><span class="info-label">Categories:</span><span class="info-value" id="info-categories">-</span></div>
-        <div class="info-item"><span class="info-label">Pages:</span><span class="info-value" id="info-pages">-</span></div>
-        <div class="info-item"><span class="info-label">Uploaded:</span><span class="info-value" id="info-uploaded">-</span></div>
-      </div>`;
-    
-    gallery.parentNode.insertBefore(container, gallery);
-    
-    // Update share links (URL halaman ini)
-    const currentUrl = encodeURIComponent(window.location.href);
-    const fbLink = container.querySelector('#share-facebook');
-    const tgLink = container.querySelector('#share-telegram');
-    const xLink = container.querySelector('#share-x');
-    if (fbLink) fbLink.href = `https://www.facebook.com/sharer/sharer.php?u=${currentUrl}`;
-    if (tgLink) tgLink.href = `https://t.me/share/url?url=${currentUrl}`;
-    if (xLink) xLink.href = `https://x.com/intent/tweet?url=${currentUrl}`;
-    
-    const controls = document.createElement('div');
-    controls.id = 'gallery-controls';
-    controls.style.cssText = 'text-align:center;margin-bottom:20px;';
-    controls.innerHTML = '<button id="showMoreBtn" class="gallery-btn" onclick="showMore()"><i class="fa-regular fa-eye"></i> Show More</button><button id="showAllBtn" class="gallery-btn" onclick="showAll()" style="background:#888;">Show All</button>';
-    gallery.parentNode.insertBefore(controls, gallery.nextSibling);
+        `;
+    });
+    document.querySelectorAll(`#${gridId} .${itemClass}`).forEach(card => {
+        card.addEventListener('click', (e) => {
+            const url = card.getAttribute('data-url');
+            if (url) window.open(url, '_blank');
+        });
+    });
+}
 
-    // Event listener untuk tombol Like & Favorite
-    document.body.addEventListener('click', function(e) {
-        // Handle Like Button
-        var likeBtn = e.target.closest('#like-btn');
-        if (likeBtn) {
-            const comicId = getComicIdFromUrl();
-            const isLiked = likeBtn.getAttribute('data-liked') === 'true'
-                || localStorage.getItem('liked_' + comicId) === 'true';
+// ==================== SHOW MORE GRID (SIMILAR / RECOMMEND) ====================
+function setupVideoGridShowMore(grid, showMoreBtn) {
+    if (!grid || !showMoreBtn) return;
 
-            // Jika sudah pernah di-like, jangan hit server lagi
-            if (isLiked) return;
-
-            likeBtn.setAttribute('data-liked', 'true');
-            likeBtn.style.background = '#1877f2';
-            likeBtn.style.cursor = 'not-allowed';
-
-            // Tampilkan angka lama + 1 dulu supaya mulus, lalu pakai angka asli server
-            const oldSpan = likeBtn.querySelector('.like-count');
-            const oldCount = oldSpan ? (parseInt(oldSpan.textContent, 10) || 0) : 0;
-            likeBtn.innerHTML = '<i class="fa-solid fa-thumbs-up"></i> Like <span class="like-count" style="background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:10px; margin-left:4px; font-size:12px;">' + (oldCount + 1) + '</span>';
-
-            // Tambah like ke server (tunggu katalog agar slug = dashboard)
-            whenCatalogReady(function() {
-                if (!(window.VH && window.VH.hit && window.VH.keyOf)) return;
-                window.VH.hit(window.VH.keyOf('like', getTrackSlug())).then(function(newCount) {
-                    if (!newCount) return; // gagal jaringan: biarkan angka optimistis
-                    likeBtn.innerHTML = '<i class="fa-solid fa-thumbs-up"></i> Like <span class="like-count" style="background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:10px; margin-left:4px; font-size:12px;">' + newCount + '</span>';
-                });
-            });
-
-            // Simpan status like (kunci per komik)
-            localStorage.setItem('liked_' + comicId, 'true');
+    const getRowLimit = () => {
+        const w = window.innerWidth;
+        if (w >= 1401) return 3;
+        if (w >= 601) return 2;
+        return 1;
+    };
+    const getCollapsedHeight = () => {
+        const items = Array.from(grid.querySelectorAll('.video-item'));
+        const limit = getRowLimit();
+        if (!items.length) return 0;
+        const visible = items.slice(0, limit);
+        const gridRect = grid.getBoundingClientRect();
+        let maxBottom = 0;
+        visible.forEach(it => {
+            const r = it.getBoundingClientRect();
+            maxBottom = Math.max(maxBottom, r.bottom - gridRect.top);
+        });
+        const cs = getComputedStyle(grid);
+        const pb = parseFloat(cs.paddingBottom) || 0;
+        return Math.ceil(maxBottom + pb);
+    };
+    const setGridHeight = (expanded, animate = true) => {
+        const full = grid.scrollHeight;
+        if (!animate) {
+            grid.style.transition = 'none';
+            grid.style.maxHeight = expanded ? 'none' : getCollapsedHeight() + 'px';
+            // force reflow then restore transition
+            grid.offsetHeight;
+            grid.style.transition = 'max-height 0.35s ease';
+            return;
         }
+        if (expanded) {
+            const start = grid.getBoundingClientRect().height;
+            grid.style.maxHeight = start + 'px';
+            grid.offsetHeight;
+            grid.style.maxHeight = full + 'px';
+            const onEnd = (e) => {
+                if (e.propertyName !== 'max-height') return;
+                grid.style.maxHeight = 'none';
+                grid.removeEventListener('transitionend', onEnd);
+            };
+            grid.addEventListener('transitionend', onEnd);
+        } else {
+            const start = grid.getBoundingClientRect().height;
+            grid.style.maxHeight = start + 'px';
+            grid.offsetHeight;
+            grid.style.maxHeight = getCollapsedHeight() + 'px';
+        }
+    };
+    const showMoreWrap = showMoreBtn.closest('.similar-show-more-wrap');
+    const applyCollapse = (animate = false) => {
+        const items = grid.querySelectorAll('.video-item');
+        const limit = getRowLimit();
+        if (items.length <= limit) {
+            grid.classList.remove('is-collapsed');
+            grid.style.maxHeight = 'none';
+            showMoreBtn.style.display = 'none';
+            showMoreBtn.textContent = 'Show more';
+            if (showMoreWrap) showMoreWrap.classList.remove('is-collapsed');
+            return;
+        }
+        showMoreBtn.style.display = 'inline-flex';
+        const expanded = showMoreBtn.dataset.expanded === 'true';
+        if (expanded) {
+            grid.classList.remove('is-collapsed');
+            showMoreBtn.textContent = 'Show less';
+            if (showMoreWrap) showMoreWrap.classList.remove('is-collapsed');
+            setGridHeight(true, animate);
+        } else {
+            grid.classList.add('is-collapsed');
+            showMoreBtn.textContent = 'Show more';
+            if (showMoreWrap) showMoreWrap.classList.add('is-collapsed');
+            setGridHeight(false, animate);
+        }
+    };
+    showMoreBtn.dataset.expanded = 'false';
+    showMoreBtn.onclick = () => {
+        const expanded = showMoreBtn.dataset.expanded === 'true';
+        showMoreBtn.dataset.expanded = expanded ? 'false' : 'true';
+        applyCollapse(true);
+    };
+    // Initial apply after images have a chance to lay out
+    requestAnimationFrame(() => applyCollapse(false));
+    window.addEventListener('resize', () => applyCollapse(false));
+}
 
-        // Handle Share Buttons (increment global di server, sama seperti dashboard)
-        var shareBtn = e.target.closest('#share-facebook, #share-x, #share-telegram, .share-btn.copy');
-        if (shareBtn) {
-            if (window.VH && window.VH.hit && window.VH.keyOf) {
-                const counterEl = document.getElementById('share-count');
-                // Optimistis: tampilkan angka lama + 1 dulu, lalu ditimpa angka asli server
-                if (counterEl) {
-                    const cur = parseInt(counterEl.textContent, 10) || 0;
-                    counterEl.textContent = cur + 1;
-                }
-                whenCatalogReady(function() {
-                    if (!(window.VH && window.VH.hit && window.VH.keyOf)) return;
-                    window.VH.hit(window.VH.keyOf('share', getTrackSlug())).then(function(newCount) {
-                        if (newCount && counterEl) counterEl.textContent = newCount;
-                    });
-                });
+// ==================== HEADER NAV (HAMBURGER & DROPDOWN) ====================
+function initHeaderNav() {
+    const dropdownBtn = document.querySelector('.dropbtn-click');
+    const dropdownContent = document.querySelector('.dropdown-content-click');
+    if (dropdownBtn && dropdownContent) {
+        dropdownBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropdownContent.classList.toggle('show');
+        });
+        document.addEventListener('click', (e) => {
+            if (!dropdownBtn.contains(e.target) && !dropdownContent.contains(e.target)) {
+                dropdownContent.classList.remove('show');
             }
-        }
+        });
+    }
 
-        // Handle Favorite Button
-        var favBtn = e.target.closest('#favorite-btn');
-        if (favBtn) {
-            const isFav = favBtn.getAttribute('data-favorited') === 'true';
-            const newFavState = !isFav;
-            favBtn.setAttribute('data-favorited', newFavState);
-            favBtn.innerHTML = newFavState ? '<i class="fa-solid fa-heart"></i> Unfavorite' : '<i class="fa-solid fa-heart"></i> Favorite';
-            favBtn.style.background = '#ff3b6f';
-
-            try {
-                let favorites = JSON.parse(localStorage.getItem('comicFavorites')) || [];
-                const comicId = getComicIdFromUrl();
-                
-                const comicData = allPages.find(p => ((p.code || "").trim().replace(/^#/, "")) === comicId || ((p.link || '').split('?')[0]).replace('.html', '') === comicId);
-                const title = comicData ? comicData.title : (document.getElementById('info-title') ? document.getElementById('info-title').textContent : '');
-                const coverImg = comicData ? comicData.image : (document.getElementById('info-cover') ? document.getElementById('info-cover').src : '');
-                
-                if (newFavState) {
-                    if (!favorites.some(f => f.id === comicId)) {
-                        favorites.push({ id: comicId, cover: coverImg, title: title });
-                    }
-                } else {
-                    favorites = favorites.filter(f => f.id !== comicId);
+    document.querySelectorAll('.more-sites-trigger').forEach((trigger) => {
+        const dropdown = trigger.nextElementSibling;
+        if (dropdown && dropdown.classList.contains('more-sites-dropdown')) {
+            trigger.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropdown.classList.toggle('show');
+            });
+            document.addEventListener('click', (e) => {
+                if (!trigger.contains(e.target) && !dropdown.contains(e.target)) {
+                    dropdown.classList.remove('show');
                 }
-                localStorage.setItem('comicFavorites', JSON.stringify(favorites));
-            } catch (err) {}
+            });
         }
     });
 
-    // Cek status like, share, dan favorite saat halaman dimuat.
-    // Dipanggil ulang setelah katalog termuat agar slug sama dengan dashboard.
-    window.refreshComicCounts = function() {
-        const comicId = getComicIdFromUrl();
-        if (!comicId) return;
-        const slugId = getTrackSlug();
-
-        // Ambil data real-time dari server
-        if (window.VH && window.VH.get && window.VH.keyOf) {
-            // Like count - AMBIL DARI SERVER SAAT LOAD
-            window.VH.get(window.VH.keyOf('like', slugId)).then(function(count) {
-                const likeBtn = document.getElementById('like-btn');
-                if (!likeBtn) return;
-                const isLiked = localStorage.getItem('liked_' + comicId) === 'true';
-                if (isLiked) {
-                    // Sudah pernah di-like: jempol penuh + "Like" + jumlah
-                    likeBtn.setAttribute('data-liked', 'true');
-                    likeBtn.disabled = true;
-                    likeBtn.style.background = '#1877f2';
-                    likeBtn.style.cursor = 'not-allowed';
-                    likeBtn.innerHTML = '<i class="fa-solid fa-thumbs-up"></i> Like <span class="like-count" style="background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:10px; margin-left:4px; font-size:12px;">' + count + '</span>';
-                } else {
-                    // Belum di-like: jempol kosong + jumlah (tanpa tulisan "Like")
-                    likeBtn.removeAttribute('data-liked');
-                    likeBtn.disabled = false;
-                    likeBtn.style.cursor = 'pointer';
-                    likeBtn.innerHTML = '<i class="fa-regular fa-thumbs-up"></i> <span class="like-count" style="background:rgba(0,0,0,0.2); padding:2px 6px; border-radius:10px; margin-left:4px; font-size:12px;">' + count + '</span>';
-                }
-            });
-            // Share count
-            window.VH.get(window.VH.keyOf('share', slugId)).then(function(count) {
-                const shareCountEl = document.getElementById('share-count');
-                if (shareCountEl) shareCountEl.textContent = count;
-            });
-        }
-
-        // Cek Favorite
-        try {
-            let favorites = JSON.parse(localStorage.getItem('comicFavorites')) || [];
-            if (favorites.some(f => f.id === comicId)) {
-                const favBtn = document.getElementById('favorite-btn');
-                if (favBtn) {
-                    favBtn.setAttribute('data-favorited', 'true');
-                    favBtn.innerHTML = '<i class="fa-solid fa-heart"></i> Unfavorite';
-                    favBtn.style.background = '#ff3b6f';
-                }
+    const hamburger = document.getElementById('hamburgerMenu');
+    const mobileNavOverlay = document.getElementById('mobileNavOverlay');
+    if (hamburger && mobileNavOverlay) {
+        hamburger.addEventListener('click', (e) => {
+            e.stopPropagation();
+            mobileNavOverlay.classList.toggle('show');
+        });
+        document.addEventListener('click', (e) => {
+            if (e.target.closest('.mobile-nav-sidebar a')) {
+                mobileNavOverlay.classList.remove('show');
             }
-        } catch (err) {}
-    };
-}
-
-function injectInfoCSS() {
-    if (document.getElementById('info-css-injected')) return;
-    const css = document.createElement('style');
-    css.id = 'info-css-injected';
-    css.textContent = `
-      .gallery-container .page-title { display:none !important; }
-      .infocomic-container { background:#1a1a1a; border:1px solid #333; border-radius:8px; padding:15px 20px; margin:0 auto 20px; display:flex; gap:20px; align-items:flex-start; max-width:1200px; flex-wrap:wrap; font-size:15px; position:relative; overflow:hidden; isolation:isolate; }
-      .infocomic-container::before {
-        content:""; position:absolute; inset:0;
-        background-image:var(--cover-bg); background-size:cover; background-position:center;
-        filter:grayscale(1); opacity:0.25; z-index:-1;
-      }
-      .infocomic-container .info-image { display:inline-block; width:25%; vertical-align:top; }
-      .infocomic-container .info-image img { max-width:100%; height:auto; border-radius:6px; border:1px solid #333; }
-      .infocomic-container .info-details { display:flex; flex-direction:column; gap:10px; flex:1; min-width: 300px; }
-      .infocomic-container .info-item { display:flex; align-items:center; gap:6px; }
-      .infocomic-container .info-label { color:#ffefef; white-space:nowrap; font-weight:900; min-width: 80px; }
-      .infocomic-container .info-value { color:#fff; font-weight:700; flex:1; }
-      .infocomic-container .upload-date { color:#999; font-weight:700; }
-      .share-btn { width:36px; height:36px; border-radius:50%; display:flex; align-items:center; justify-content:center; text-decoration:none; color:#fff; transition:transform 0.2s, background 0.2s; border:1px solid #444; }
-      .share-btn:hover { transform:translateY(-2px); }
-      .share-btn.facebook { background: #3b5998; }
-      .share-btn.telegram { background: #0088cc; }
-      .share-btn.x { background: #000; }
-      .share-btn.copy { background: #555; cursor: pointer; border: none; }
-      .share-btn.copy:hover { background: #777; }
-      .info-tag { display:inline-flex; align-items:stretch; background:#555; color:#fff; margin:2px 3px; border-radius:4px; font-weight:700; font-size:13px; overflow:hidden; border:1px solid #777; }
-      .info-tag .tag-name, .info-tag a.tag-name { padding:3px 0 3px 8px; color:inherit; text-decoration:none; display:inline-block; }
-      .info-tag a.tag-name:hover { background:#666; }
-      .tag-count { display:flex; align-items:center; color:#fff; background:#000; padding:3px 7px; margin-left:6px; font-size:12px; }
-      .gallery-btn { background:#f10000; border:none; color:#fff; padding:10px 25px; font-size:15px; font-weight:700; cursor:pointer; border-radius:6px; margin:0 5px; transition:opacity 0.2s; }
-      .gallery-btn:hover { opacity:0.8; }
-      #showAllBtn { background:#888; }
-      #comic-gallery { background:#1a1a1a; border:1px solid #333; border-radius:8px; width:100%; max-width:1200px; padding:10px; margin:0 auto 20px; display:grid; grid-template-columns:repeat(5,1fr); gap:10px; }
-      #comic-gallery img { display:block; border-top-left-radius:.3em; border-top-right-radius:.3em; max-width:100%; height:auto; background-color:#1f1f1f; color:transparent; }
-      #comic-gallery img.highlight {
-        border-color: #f10000;
-        transition: all 0.3s ease;
-      }
-      /* MORE-LIKE-THIS SLIDER (ala videohen): geser horizontal + snap */
-      #more-like-this-grid {
-        position: relative;
-        display: flex;
-        overflow-x: auto;
-        overflow-y: hidden;
-        gap: 8px;
-        padding: 10px 10px 14px;
-        cursor: grab;
-        user-select: none;
-        -webkit-user-select: none;
-        touch-action: pan-x pan-y;
-        scrollbar-width: none;
-        -ms-overflow-style: none;
-      }
-      #more-like-this-grid::-webkit-scrollbar { display: none; }
-      #more-like-this-grid .comic-item {
-        flex: 0 0 auto;
-        width: 42%;
-        scroll-snap-align: start;
-        animation: mlSlideIn 0.55s cubic-bezier(0.22, 1, 0.36, 1) backwards;
-        overflow: visible;
-      }
-      #more-like-this-grid .comic-item:hover .comic-title {
-        max-height: 34px;
-        background: #343535;
-        box-shadow: none;
-      }
-      @media (min-width: 540px) {
-        #more-like-this-grid .comic-item { width: 30%; }
-      }
-      @media (min-width: 768px) {
-        #more-like-this-grid .comic-item { width: 23%; }
-      }
-      @media (min-width: 1000px) {
-        #more-like-this-grid .comic-item { width: 15.5%; }
-      }
-      @keyframes mlSlideIn {
-        from { opacity: 0; transform: translateY(25px) scale(0.95); }
-        to { opacity: 1; transform: translateY(0) scale(1); }
-      }
-      .close-btn:hover {
-        color: #f10000;
-      }
-      .nav-arrow:hover {
-        color: #f10000;
-      }
-      .zoom-btn:hover {
-        color: #f10000;
-      }
-      @media (max-width:1024px) { 
-        #comic-gallery { grid-template-columns:repeat(3,1fr); } 
-        .infocomic-container .info-image { width:35%; } 
-        .infocomic-container { font-size: 14px; }
-        .infocomic-container .info-item { font-size: 14px; }
-      }
-      @media (max-width:600px) { #comic-gallery { grid-template-columns:repeat(2,1fr); } .infocomic-container .info-image { width:100%; display:block; } }
-      @media (max-width:410px) { .infocomic-container .info-image img { max-width:100%; } }
-      #more-like-this-section { max-width:1200px; margin:20px auto; }
-      #more-like-this-section .section-title { display:flex; align-items:center; margin:10px 0; font-size:20px; font-weight:bold; }
-      #more-like-this-section .section-title::after { content:''; flex:1; height:3px; background:#b80006; margin-left:5px; }
-      #more-like-this-section .title-ribbon { background:#b80006; color:#fff; padding:5px 25px 5px 10px; clip-path:polygon(0 0,100% 0,85% 100%,100% 100%,0 100%,0px 50%); white-space:nowrap; }
-      .comic-grid { display:grid; grid-template-columns:repeat(5,1fr); gap:5px; background-color:#292b2b; padding:10px; border-radius:5px; }
-      .comic-item { position:relative; margin-bottom:1em; }
-      .comic-item:hover { border-color:#ff0008; border-radius:5px; z-index:100; color:#ff0008; background:#000000; }
-      .comic-thumb-container { aspect-ratio:2/3; overflow:hidden; background:#222; border-radius:5px 5px 0 0; }
-      .comic-thumb { max-width:100%; height:auto; display:block; }
-      .comic-title { line-height:15px; font-size:12px; left:0; right:0; top:94%; position:absolute; z-index:10; overflow:hidden; width:100%; max-height:34px; padding:3px; background-color:#343535; font-weight:700; display:block; text-align:center; text-decoration:none; color:#ff0008; border-bottom-left-radius:.3em; border-bottom-right-radius:.3em; }
-      .comic-item:hover .comic-title { max-height:100%; box-shadow:0 10px 20px var(--shadow); background:#3f3d3d; }
-      @media (max-width:600px) { .comic-grid { grid-template-columns:repeat(2,1fr); gap:4px; padding:5px; } }
-    `;
-    document.head.appendChild(css);
-}
-
-// ========= HELPER FUNCTIONS =========
-window.incrementShare = function() {
-    if (window.VH && window.VH.hit && window.VH.keyOf) {
-        window.VH.hit(window.VH.keyOf('share', getTrackSlug())).then(function(newCount) {
-            const counterEl = document.getElementById('share-count');
-            if (counterEl) counterEl.textContent = newCount;
         });
     }
+
+    const navRandomMobile = document.getElementById('navRandomMobile');
+    if (navRandomMobile) {
+        navRandomMobile.addEventListener('click', (e) => {
+            e.preventDefault();
+            if (allVideos.length) {
+                const randomIndex = Math.floor(Math.random() * allVideos.length);
+                const item = allVideos[randomIndex];
+                window.open(buildVideoUrl(item.link), '_blank');
+            }
+        });
+    }
+}
+
+// ==================== HEADER EVENTS ====================
+window.attachHeaderEvents = function() {
+    const searchBtnDesktop = document.getElementById('searchBtnDesktop');
+    const searchInputDesktop = document.getElementById('searchInputDesktop');
+    if (searchBtnDesktop) searchBtnDesktop.onclick = () => goToSearchPage(searchInputDesktop?.value || '');
+    if (searchInputDesktop) searchInputDesktop.onkeypress = (e) => { if(e.key === 'Enter') goToSearchPage(e.target.value); };
+    
+    const mobileIcon = document.getElementById('searchIconMobile');
+    const mobileOverlay = document.getElementById('mobileSearchOverlay');
+    const closeSearch = document.getElementById('closeSearchBtn');
+    const mobileSearchBtn = document.getElementById('searchBtnMobile');
+    const mobileSearchInput = document.getElementById('searchInputMobile');
+    
+    if(mobileIcon) mobileIcon.onclick = () => { if(mobileOverlay) mobileOverlay.style.display = 'block'; setTimeout(() => mobileSearchInput?.focus(), 100); };
+    if(closeSearch) closeSearch.onclick = () => { if(mobileOverlay) mobileOverlay.style.display = 'none'; if(mobileSearchInput) mobileSearchInput.value = ''; };
+    if(mobileSearchBtn) mobileSearchBtn.onclick = () => { const q = mobileSearchInput?.value.trim() || ''; if(mobileOverlay) mobileOverlay.style.display = 'none'; goToSearchPage(q); };
+    if(mobileSearchInput) mobileSearchInput.onkeypress = (e) => { if(e.key === 'Enter') { const q = e.target.value.trim(); if(mobileOverlay) mobileOverlay.style.display = 'none'; goToSearchPage(q); } };
+    if(mobileOverlay) mobileOverlay.addEventListener('click', (e) => { if(e.target === mobileOverlay) mobileOverlay.style.display = 'none'; });
+    
+    const navHome = document.getElementById('navHome');
+    const navRandom = document.getElementById('navRandom');
+    const navComic = document.getElementById('navComic');
+    const navVideo34 = document.getElementById('navVideo34');
+    const logoClick = document.getElementById('logoClick');
+    
+    if(navHome) navHome.onclick = (e) => { e.preventDefault(); goHome(); };
+    if(navRandom) navRandom.onclick = (e) => { e.preventDefault(); getRandomVideo(); };
+    if(navComic) navComic.onclick = (e) => { e.preventDefault(); goComic(); };
+    if(navVideo34) navVideo34.onclick = (e) => { e.preventDefault(); openVideo34(); };
+    if(logoClick) logoClick.onclick = () => goHome();
+    
+    const genreBtn = document.getElementById('navGenre');
+    const genreDropdown = document.getElementById('genreDropdown');
+    if(genreBtn) genreBtn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); if(genreDropdown) genreDropdown.classList.toggle('show'); });
+    document.addEventListener('click', (e) => { if(!genreBtn?.contains(e.target) && !genreDropdown?.contains(e.target)) genreDropdown?.classList.remove('show'); });
+    
+    document.addEventListener('click', (e) => {
+        if(genreDropdown && genreDropdown.contains(e.target) && e.target.getAttribute('data-genre')) {
+            const genre = e.target.getAttribute('data-genre');
+            window.location.href = `../genre.html?genre=${encodeURIComponent(genre)}`;
+            genreDropdown.classList.remove('show');
+        }
+    });
+
+    initHeaderNav();
 };
 
-// ========= INITIALIZATION =========
-document.addEventListener("DOMContentLoaded", function() {
-    // Event listener untuk tombol Favorite di header
-    document.body.addEventListener('click', function(e) {
-        var favBtn = e.target.closest('#navFavorite, #navFavoriteMobile');
-        if (favBtn) {
-            e.preventDefault();
-            window.location.href = '../favorite.html';
+// ==================== LOAD DATA UTAMA (BASE.HTML MODE) ====================
+function normalizeVideoData(raw) {
+    const map = {};
+    if (!raw) return map;
+    const src = raw.videos ? raw.videos : raw;
+    Object.keys(src).forEach(k => {
+        if (k.startsWith('_')) return;
+        const e = src[k] || {};
+        const ids = e.videoIds || e.ids || [];
+        const imgs = e.episodeImages || e.images || {};
+        map[k] = { ids: Array.isArray(ids) ? ids : [], images: imgs || {} };
+        // alias biar dua format jalan
+        map[k].videoIds = map[k].ids;
+        map[k].episodeImages = map[k].images;
+    });
+    return map;
+}
+async function loadData() {
+    try {
+        const daftarLists = await Promise.all(DATA_FILES.map(u => fetch(u + '?t=' + Date.now()).then(r => { if (!r.ok) throw 0; return r.json(); }).then(d => d.pages || []).catch(() => [])));
+        const seenLink = {};
+        const mergedPages = [];
+        daftarLists.forEach(items => items.forEach(p => {
+            if (!p || !p.link) return;
+            const k = String(p.link).trim().toLowerCase();
+            if (seenLink[k]) return;
+            seenLink[k] = true;
+            mergedPages.push(p);
+        }));
+        allVideos = mergedPages.filter(item => (item.lengkap || "").trim().toLowerCase() === "yes").map(item => ({ ...item }));
+
+        try {
+            const vidRaws = await Promise.all(DATA_VIDEO_FILES.map(u => fetch(u + '?t=' + Date.now()).then(r => { if (!r.ok) throw 0; return r.json(); }).catch(() => null)));
+            videoDataMap = {};
+            vidRaws.forEach(rawVid => {
+                if (!rawVid) return;
+                const part = normalizeVideoData(rawVid);
+                Object.keys(part).forEach(k => { if (!videoDataMap[k]) videoDataMap[k] = part[k]; });
+            });
+            console.log("id-video loaded:", Object.keys(videoDataMap).length);
+        } catch(e) { console.warn("id-video gagal:", e); }
+
+        console.log("Data loaded:", allVideos.length);
+
+        selectedVideo = null;
+        const urlParams = new URLSearchParams(window.location.search);
+        const linkParam = urlParams.get('link');
+        const titleParam = urlParams.get('title') || urlParams.get('v');
+        const effectiveLink = getEffectiveLink();
+
+        // --- PRETTY + BASE MODE: cari via ?link= atau /p/Judul ---
+        if (!selectedVideo && effectiveLink && allVideos.length > 0) {
+            selectedVideo = findVideoByLink(effectiveLink);
+            if (selectedVideo) console.log("Video ditemukan dari URL :", effectiveLink, "→", selectedVideo.title);
+        }
+
+        // --- isi VIDEO_IDS dari id-video.json ---
+        if ((!window.VIDEO_IDS || window.VIDEO_IDS.length === 0) && selectedVideo) {
+            const ent = getVideoDataEntry(selectedVideo.link) || getVideoDataEntry(effectiveLink);
+            if (ent) {
+                window.VIDEO_IDS = ent.ids || [];
+                window.EPISODE_IMAGES = ent.images || {};
+                window.CURRENT_TITLE = selectedVideo.title;
+                console.log("VIDEO_IDS diisi dari id-video.json:", window.VIDEO_IDS);
+            }
+        }
+        // fallback: coba effectiveLink langsung sebagai key (walau belum ketemu di daftar)
+        if ((!window.VIDEO_IDS || window.VIDEO_IDS.length === 0) && effectiveLink) {
+            const ent2 = getVideoDataEntry(effectiveLink);
+            if (ent2) {
+                window.VIDEO_IDS = ent2.ids || [];
+                window.EPISODE_IMAGES = ent2.images || {};
+                console.log("VIDEO_IDS diisi via effectiveLink key:", effectiveLink);
+            }
+        }
+
+        if (window.VIDEO_IDS && window.VIDEO_IDS.length > 0) {
+            console.log("Memanggil initVideoPlayer dengan IDs:", window.VIDEO_IDS);
+            initVideoPlayer('videoArea', window.VIDEO_IDS);
+        } else {
+            console.error('VIDEO_IDS tidak ditemukan!');
+            const _va = document.getElementById('videoArea');
+            if (_va) _va.innerHTML = '<div style="color:red;padding:20px;text-align:center">Error: VIDEO_IDS tidak ditemukan. Coba buka via ?link=NamaFile.html</div>';
+        }
+        
+        // ==================== OTOMATIS AMBIL JUDUL DARI NAMA FILE ====================
+        let autoTitle = getAutoTitleFromFileName();
+        const currentFileName = decodeURIComponent(window.location.pathname.split('/').pop());
+        
+        // CEK dari link/NAMA FILE (paling akurat - link di daftar.json = nama file)
+        if (!selectedVideo && currentFileName && allVideos.length > 0) {
+            selectedVideo = allVideos.find(video => {
+                const vLink = (video.link || "").trim();
+                return vLink === currentFileName ||
+                       vLink === currentFileName.replace('.html', '') + '.html' ||
+                       vLink === currentFileName.replace('.html', '');
+            });
+            if (selectedVideo) {
+                console.log("Video ditemukan dari nama file (link):", currentFileName, "→", selectedVideo.title);
+            }
+        }
+        
+        // CEK dari autoTitle (nama file) - PAKAI includes
+        if (!selectedVideo && autoTitle && autoTitle !== '' && autoTitle !== 'index' && allVideos.length > 0) {
+            selectedVideo = allVideos.find(video => 
+                titleMatches(video.title, autoTitle)
+            );
+            if (selectedVideo) {
+                console.log("Video ditemukan dari nama file (includes):", autoTitle, "â†’", selectedVideo.title);
+            }
+        }
+        
+        // Jika tidak ketemu, cek dari window.CURRENT_TITLE (jika ada)
+        if (!selectedVideo && window.CURRENT_TITLE && allVideos.length > 0) {
+            selectedVideo = allVideos.find(video => 
+                titleMatches(video.title, window.CURRENT_TITLE)
+            );
+            if (selectedVideo) {
+                console.log("Video ditemukan dari window.CURRENT_TITLE (includes):", window.CURRENT_TITLE, "â†’", selectedVideo.title);
+            }
+        }
+        
+        // Jika tidak ketemu, cek dari URL parameter
+        if (!selectedVideo && titleParam && allVideos.length > 0) {
+            selectedVideo = allVideos.find(video => 
+                titleMatches(video.title, titleParam)
+            );
+            if (selectedVideo) {
+                console.log("Video ditemukan dari URL parameter (includes):", titleParam, "â†’", selectedVideo.title);
+            }
+        }
+        
+if (selectedVideo) {
+            window.SELECTED_VIDEO_TITLE = selectedVideo.title;
+        } else {
+            selectedVideo = null;
+        }
+        
+        if (!selectedVideo) {
+            console.error("VIDEO TIDAK DITEMUKAN! AutoTitle:", autoTitle);
+            const videoInfoContainer = document.getElementById('videoInfoContainer');
+            const videoInfoContainer2 = document.getElementById('videoInfoContainer2');
+            [videoInfoContainer, videoInfoContainer2].filter(Boolean).forEach(container => {
+                container.innerHTML = `
+                    <h1><i class="fa-solid fa-circle-exclamation"></i> Video Tidak Ditemukan</h1>
+                    <div class="genre-tags-container">
+                        <span class="genre-label">Judul "${autoTitle || window.CURRENT_TITLE || titleParam || 'Unknown'}" tidak ada di database</span>
+                    </div>
+                `;
+            });
+        }
+        
+        const videoInfoContainer = document.getElementById('videoInfoContainer');
+        const videoInfoContainer2 = document.getElementById('videoInfoContainer2');
+        const infoContainers = [videoInfoContainer, videoInfoContainer2].filter(Boolean);
+        if (infoContainers.length > 0 && selectedVideo) {
+            let genresHtml = '';
+            if (selectedVideo.genre && selectedVideo.genre.trim() !== '') {
+                const genreList = selectedVideo.genre.split(',').map(g => g.trim());
+                genresHtml = genreList.map(genre => `
+                    <div class="genre-tag" data-genre="${escapeHtml(genre)}">
+                        ${escapeHtml(genre)}
+                    </div>
+                `).join('');
+            } else {
+                genresHtml = '<div style="color:#666">Tidak ada genre tersedia</div>';
+            }
+            
+            let studiosHtml = '';
+            if (selectedVideo.studio && selectedVideo.studio.trim() !== '') {
+                const studioList = selectedVideo.studio.split(',').map(s => s.trim()).filter(Boolean);
+                studiosHtml = studioList.map(studio => `
+                    <span class="studio-tag" data-studio="${escapeHtml(studio)}">${escapeHtml(studio)}</span>
+                `).join('');
+            } else {
+                studiosHtml = '<span style="color:#666">-</span>';
+            }
+            
+            document.title = `${selectedVideo.title} - Allyoulike Video`;
+
+            const posterHtml = selectedVideo.image && selectedVideo.image.trim() !== ''
+                ? `<img class="video-poster" src="${escapeHtml(selectedVideo.image)}" alt="${escapeHtml(selectedVideo.title || 'Poster')}" onerror="this.style.display='none'">`
+                : '';
+
+            const months = ['Jan.','Feb.','Mar.','Apr.','May','Jun.','Jul.','Aug.','Sep.','Oct.','Nov.','Dec.'];
+            const formatDate = (d) => {
+                if (!d) return '-';
+                const dt = new Date(d);
+                if (isNaN(dt.getTime())) return d;
+                return `${months[dt.getMonth()]} ${dt.getDate()}, ${dt.getFullYear()}`;
+            };
+
+            const airDate = formatDate(selectedVideo['First air date']);
+            const lastAirDate = formatDate(selectedVideo['Last air date']);
+            const rawScore = (selectedVideo.rating && selectedVideo.rating.trim()) ? selectedVideo.rating.trim() : '';
+            const numericScore = rawScore ? parseFloat(rawScore) : NaN;
+            const scoreValue = !rawScore ? '-' : (isNaN(numericScore) ? escapeHtml(rawScore) : numericScore.toFixed(1));
+
+            let rating = '';
+            if (rawScore !== '') {
+                const filledStars = isNaN(numericScore) ? 0 : Math.max(0, Math.min(10, Math.round(numericScore)));
+                const emptyStars = 10 - filledStars;
+                const starsHtml = `${'<i class="fa-solid fa-star star-filled"></i>'.repeat(filledStars)}${'<i class="fa-regular fa-star star-empty"></i>'.repeat(emptyStars)}`;
+                rating = `<div class="video-rating"><span class="rating-box">${scoreValue}</span><span class="rating-stars">${starsHtml}</span></div>`;
+            }
+
+            const sinopsisText = selectedVideo.sinopsis && selectedVideo.sinopsis.trim() !== '' ? selectedVideo.sinopsis.trim() : '';
+            const sinopsis = sinopsisText
+                ? `<div class="sinopsis-box"><div class="sinopsis-label">Synopsis</div><p class="video-sinopsis">${escapeHtml(sinopsisText)}</p><button type="button" class="synopsis-toggle-btn" style="display:none;">Show more</button></div>`
+                : '';
+
+            const pageUrl = window.location.href;
+            const watchEpButton = `<button class="watch-ep-btn" type="button" title="Watch Episode 1"><i class="fa-solid fa-play"></i> Watch Ep 1</button>`;
+            const shareButtons = `
+                <div class="share-buttons">
+                    ${watchEpButton}
+                    <span class="share-label">Share <span class="vh-share-el">0</span></span>
+                    <button class="share-btn share-fb" type="button" title="Share ke Facebook" aria-label="Share ke Facebook" data-platform="facebook" data-url="${escapeHtml(pageUrl)}"><i class="fa-brands fa-facebook-f"></i></button>
+                    <button class="share-btn share-tw" type="button" title="Share ke X" aria-label="Share ke X" data-platform="twitter" data-url="${escapeHtml(pageUrl)}"><i class="fa-brands fa-x-twitter"></i></button>
+                    <button class="share-btn share-tg" type="button" title="Share ke Telegram" aria-label="Share ke Telegram" data-platform="telegram" data-url="${escapeHtml(pageUrl)}"><i class="fa-solid fa-paper-plane"></i></button>
+                    <button class="share-btn share-copy" type="button" title="Salin link" aria-label="Salin link" data-platform="copy" data-url="${escapeHtml(pageUrl)}"><i class="fa-solid fa-link"></i></button>
+                </div>
+            `;
+            const shareButtons2 = shareButtons.replace(watchEpButton, '');
+
+            const infoHtml = `
+                <div class="video-left-col">
+                    ${posterHtml}
+                    <div class="video-details">
+                        <div class="detail-row"><span class="detail-label">Score</span><span class="detail-value score-value"><i class="fa-solid fa-star"></i> ${scoreValue}</span></div>
+                        <div class="detail-row"><span class="detail-label">First air date</span><span class="detail-value date-value">${escapeHtml(airDate)}</span></div>
+                        <div class="detail-row"><span class="detail-label">Last air date</span><span class="detail-value date-value">${escapeHtml(lastAirDate)}</span></div>
+                        <div class="detail-row"><span class="detail-label">Episodes</span><span class="detail-value">${escapeHtml(selectedVideo.episode || '-')}</span></div>
+                        <div class="detail-row"><span class="detail-label">Studio</span><span class="detail-value">${studiosHtml}</span></div>
+                        <div class="detail-row"><span class="detail-label">Status</span><span class="detail-value status-value">${escapeHtml(selectedVideo.Status || '-')}</span></div>
+                    </div>
+                </div>
+                <div class="video-right-col">
+                    <h1 class="video-title-plain">${escapeHtml(selectedVideo.title || 'Untitled')}</h1>
+                    <div class="video-airdate"><i class="fa-regular fa-calendar"></i> ${escapeHtml(airDate)}</div>
+                    <div class="genre-tags-container">${genresHtml}</div>
+                    <hr class="info-separator">
+                    ${rating}
+                    <hr class="info-separator">
+                    ${shareButtons}
+                    ${sinopsis}
+                </div>
+            `;
+
+            const infoHtml2 = `
+                <div class="video-left-col">
+                    ${posterHtml}
+                </div>
+                <div class="video-right-col">
+                    <h1 class="video-title-plain"><span class="vtp-text">${escapeHtml(selectedVideo.title || 'Untitled')}</span><span class="vtp-ep"></span></h1>
+                    <div class="video-airdate"><i class="fa-regular fa-calendar"></i> ${escapeHtml(airDate)}</div>
+                    <div class="genre-tags-container">${genresHtml}</div>
+                    <hr class="info-separator">
+                    ${rating}
+                    ${shareButtons2}
+                    ${sinopsis}
+                </div>
+            `;
+
+            infoContainers.forEach((container, idx) => {
+                container.innerHTML = (idx === 1) ? infoHtml2 : infoHtml;
+            });
+
+            infoContainers.forEach(container => {
+                container.querySelectorAll('.detail-value.status-value').forEach(el => {
+                    const s = (el.textContent || "").trim().toLowerCase();
+                    if (s.includes('complete') || s.includes('selesai') || s.includes('lengkap')) {
+                        el.classList.add('status-complete');
+                    } else if (s.includes('ongoing') || s.includes('berjalan')) {
+                        el.classList.add('status-ongoing');
+                    }
+                });
+            });
+
+            if (typeof window.VH_hitVideoPage === 'function') window.VH_hitVideoPage(selectedVideo.title);
+            if (typeof window.VH_fillVideoStats === 'function') window.VH_fillVideoStats(selectedVideo.title);
+
+            document.querySelectorAll('.share-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    const platform = btn.getAttribute('data-platform');
+                    const url = btn.getAttribute('data-url');
+                    const title = selectedVideo.title || '';
+                    const encUrl = encodeURIComponent(url);
+                    const encTitle = encodeURIComponent(title);
+                    let shareUrl = '';
+                    if (platform === 'facebook') shareUrl = `https://www.facebook.com/sharer/sharer.php?u=${encUrl}`;
+                    if (platform === 'twitter') shareUrl = `https://twitter.com/intent/tweet?url=${encUrl}&text=${encTitle}`;
+                    if (platform === 'telegram') shareUrl = `https://t.me/share/url?url=${encUrl}&text=${encTitle}`;
+
+                    if (navigator.clipboard) {
+                        navigator.clipboard.writeText(url).catch(() => {});
+                    } else {
+                        const ta = document.createElement('textarea');
+                        ta.value = url;
+                        document.body.appendChild(ta);
+                        ta.select();
+                        try { document.execCommand('copy'); } catch (e) {}
+                        document.body.removeChild(ta);
+                    }
+
+                    if (platform === 'copy') {
+                        const icon = btn.querySelector('i');
+                        const oldIconClass = icon ? icon.className : '';
+                        const oldTitle = btn.getAttribute('title');
+                        if (icon) icon.className = 'fa-solid fa-check';
+                        btn.setAttribute('title', 'Tersalin!');
+                        setTimeout(() => {
+                            if (icon) icon.className = oldIconClass;
+                            if (oldTitle) btn.setAttribute('title', oldTitle);
+                        }, 1500);
+                        return;
+                    }
+
+                    // hit dulu (keepalive) baru buka popup biar tidak ke-cancel
+                    if (typeof window.VH_hitShare === 'function' && title) {
+                        try{ window.VH_hitShare(title); }catch(e){ console.warn('hitShare err',e); }
+                    } else {
+                        console.warn('[VH] hitShare tidak ada/title kosong', title);
+                    }
+                    window.open(shareUrl, '_blank');
+                });
+            });
+
+            document.querySelectorAll('.watch-ep-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    if (typeof window.VH_playEpisode === 'function') {
+                        window.VH_playEpisode(0);
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }
+                });
+            });
+
+            document.querySelectorAll('.genre-tag').forEach(tag => {
+                tag.addEventListener('click', () => {
+                    const genre = tag.getAttribute('data-genre');
+                    if (genre) window.location.href = `../genre.html?genre=${encodeURIComponent(genre)}`;
+                });
+            });
+
+            document.querySelectorAll('.studio-tag').forEach(tag => {
+                tag.addEventListener('click', () => {
+                    const studio = tag.getAttribute('data-studio');
+                    if (studio) window.location.href = `../genre.html?genre=${encodeURIComponent(studio)}`;
+                });
+            });
+
+            setupSynopsisToggle();
+        }
+
+        function setupSynopsisToggle() {
+            const containers = ['videoInfoContainer', 'videoInfoContainer2']
+                .map(id => document.getElementById(id))
+                .filter(Boolean);
+
+            const setups = containers.map(container => {
+                const box = container.querySelector('.sinopsis-box');
+                const p = container.querySelector('.video-sinopsis');
+                const btn = container.querySelector('.synopsis-toggle-btn');
+                if (!box || !p || !btn) return null;
+
+                const rightCol = container.querySelector('.video-right-col');
+                const placeSynopsis = () => {
+                    if (container.id !== 'videoInfoContainer' || !box || !rightCol) return;
+                    const narrow = window.matchMedia('(max-width: 450px)').matches;
+                    if (narrow) {
+                        if (box.parentElement !== container) container.appendChild(box);
+                    } else {
+                        if (box.parentElement !== rightCol) rightCol.appendChild(box);
+                    }
+                };
+
+                const apply = () => {
+                    placeSynopsis();
+                    const mobile = window.matchMedia('(max-width: 600px)').matches;
+                    if (!mobile) {
+                        p.classList.remove('is-collapsed', 'is-expanded');
+                        btn.style.display = 'none';
+                        btn.textContent = 'Show more';
+                        return;
+                    }
+                    if (p.classList.contains('is-expanded')) {
+                        btn.style.display = 'inline-block';
+                        btn.textContent = 'Show less';
+                        return;
+                    }
+                    p.classList.add('is-collapsed');
+                    // show button only if text overflows 3 lines
+                    const overflowing = p.scrollHeight > p.clientHeight + 1;
+                    btn.style.display = overflowing ? 'inline-block' : 'none';
+                    btn.textContent = 'Show more';
+                };
+
+                btn.onclick = () => {
+                    const expanded = p.classList.toggle('is-expanded');
+                    p.classList.toggle('is-collapsed', !expanded);
+                    btn.textContent = expanded ? 'Show less' : 'Show more';
+                };
+
+                requestAnimationFrame(apply);
+                return apply;
+            }).filter(Boolean);
+
+            if (window.__vhSynopsisResize) window.removeEventListener('resize', window.__vhSynopsisResize);
+            window.__vhSynopsisResize = () => setups.forEach(fn => fn());
+            window.addEventListener('resize', window.__vhSynopsisResize, { passive: true });
+        }
+        
+        // ==================== NEW UPDATE (SELALU FRESH, TIDAK PAKAI CACHE) ====================
+        const sortedByDate = [...allVideos].sort((a, b) => new Date(b.date) - new Date(a.date));
+        let newUpdates = sortedByDate.slice(0, 16);
+        
+        if (selectedVideo) {
+            newUpdates = newUpdates.filter(video => video.title !== selectedVideo.title);
+            
+            if (newUpdates.length < 12 && allVideos.length > newUpdates.length) {
+                const additional = allVideos.filter(v => 
+                    v.title !== selectedVideo.title && 
+                    !newUpdates.some(existing => existing.title === v.title)
+                ).slice(0, 12 - newUpdates.length);
+                newUpdates = [...newUpdates, ...additional];
+            }
+        }
+        newUpdates = newUpdates.slice(0, 12);
+        
+        // ==================== RECOMMEND (RANDOM, DISIMPAN 24 JAM) ====================
+        const RECOMMEND_CACHE_KEY = 'vh_random_recommend_v1';
+        const RECOMMEND_TTL = 24 * 60 * 60 * 1000;
+        const RECOMMEND_LIMIT = 12;
+        const videoKeyOf = (v) => (v && v.link) ? String(v.link) : (v && v.title ? `title:${String(v.title).trim().toLowerCase()}` : '');
+        const titleKeyOf = (v) => (v && v.title) ? String(v.title).trim().toLowerCase() : '';
+        const currentKey = selectedVideo ? videoKeyOf(selectedVideo) : '';
+        const currentTitleKey = selectedVideo ? titleKeyOf(selectedVideo) : '';
+        const isCurrentVideo = (v) => !!v && (
+            (currentKey && videoKeyOf(v) === currentKey) ||
+            (currentTitleKey && titleKeyOf(v) === currentTitleKey)
+        );
+        const recommendLimit = Math.min(RECOMMEND_LIMIT, Math.max(0, allVideos.length - (selectedVideo ? 1 : 0)));
+
+        function shuffleVideos(list) {
+            for (let i = list.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [list[i], list[j]] = [list[j], list[i]];
+            }
+            return list;
+        }
+
+        function readCachedRecommend() {
+            try {
+                const raw = localStorage.getItem(RECOMMEND_CACHE_KEY);
+                if (!raw) return null;
+                const parsed = JSON.parse(raw);
+                if (!parsed || !Array.isArray(parsed.links) || !parsed.savedAt) return null;
+                if (Date.now() - Number(parsed.savedAt) >= RECOMMEND_TTL) return null;
+                const byKey = new Map(allVideos.map(v => [videoKeyOf(v), v]));
+                const seen = new Set();
+                const items = [];
+                parsed.links.forEach(key => {
+                    const video = byKey.get(key);
+                    if (!video) return;
+                    const videoKey = videoKeyOf(video);
+                    if (seen.has(videoKey)) return;
+                    seen.add(videoKey);
+                    items.push(video);
+                });
+                return items.length ? items : null;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function pickRandomRecommend() {
+            const seen = new Set();
+            const pool = allVideos.filter(v => {
+                if (isCurrentVideo(v)) return false;
+                const key = videoKeyOf(v);
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            });
+            return shuffleVideos(pool).slice(0, recommendLimit);
+        }
+
+        let recommendVideos = readCachedRecommend();
+        if (!recommendVideos || recommendVideos.length === 0) {
+            recommendVideos = pickRandomRecommend();
+            try {
+                localStorage.setItem(RECOMMEND_CACHE_KEY, JSON.stringify({
+                    links: recommendVideos.map(videoKeyOf),
+                    savedAt: Date.now()
+                }));
+            } catch (e) {}
+        }
+        renderVideoGrid(recommendVideos, 'recommend-videos-grid', false, 'recommend');
+        renderVideoGrid(recommendVideos, 'main-recommend-videos-grid', false);
+
+        // ==================== SIMILAR TITLES (TIDAK BOLEH SAMA DENGAN RECOMMEND) ====================
+        const recommendLinkSet = new Set(recommendVideos.map(videoKeyOf));
+        const recommendTitleSet = new Set(recommendVideos.map(titleKeyOf).filter(Boolean));
+        let recommendations = getGenreRecommendations(allVideos, selectedVideo, 12, 2, Array.from(recommendLinkSet));
+        const seenSimilarKeys = new Set();
+        recommendations = recommendations.filter(v => {
+            const videoKey = videoKeyOf(v);
+            if (seenSimilarKeys.has(videoKey)) return false;
+            seenSimilarKeys.add(videoKey);
+            return !recommendTitleSet.has(titleKeyOf(v));
+        });
+
+        if (recommendations.length < 12) {
+            const usedLink = new Set([...recommendLinkSet, ...recommendations.map(videoKeyOf)]);
+            const usedTitle = new Set([...recommendTitleSet, ...recommendations.map(titleKeyOf).filter(Boolean)]);
+            const fillers = shuffleVideos(allVideos.filter(v => {
+                if (isCurrentVideo(v)) return false;
+                if (usedLink.has(videoKeyOf(v))) return false;
+                if (usedTitle.has(titleKeyOf(v))) return false;
+                return true;
+            }));
+            recommendations = recommendations.concat(fillers.slice(0, 12 - recommendations.length));
+        }
+        window.SIDE_SIMILAR_TITLES = recommendations.map(v => v.title);
+
+        renderVideoGrid(recommendations, 'similar-videos-grid', false);
+        // Duplikat daftar yang sama untuk panel samping
+        renderVideoGrid(recommendations, 'side-similar-videos-grid', false);
+        const sideSimilarTitle = document.getElementById('sideSimilarTitle');
+        if (sideSimilarTitle) sideSimilarTitle.textContent = `Side Similar Titles (${recommendations.length})`;
+
+        setupVideoGridShowMore(
+            document.getElementById('similar-videos-grid'),
+            document.getElementById('similarShowMoreBtn')
+        );
+        setupVideoGridShowMore(
+            document.getElementById('main-recommend-videos-grid'),
+            document.getElementById('mainRecommendShowMoreBtn')
+        );
+        
+        const genreDropdown = document.getElementById('genreDropdown');
+        if (genreDropdown && allVideos.length > 0) {
+            const allGenres = new Set();
+            allVideos.forEach(video => {
+                if (video.genre) {
+                    video.genre.split(',').forEach(g => allGenres.add(g.trim()));
+                }
+            });
+            genreDropdown.innerHTML = Array.from(allGenres).map(genre => 
+                `<a href="#" data-genre="${escapeHtml(genre)}">${escapeHtml(genre)}</a>`
+            ).join('');
+        }
+
+        scheduleSideRecommendAlign();
+        
+    } catch(err) {
+        console.error('Gagal load data:', err);
+        const videoInfoContainer = document.getElementById('videoInfoContainer');
+        if (videoInfoContainer) {
+            videoInfoContainer.innerHTML = `
+                <h1><i class="fa-solid fa-circle-exclamation"></i> Gagal Memuat Data</h1>
+                <div class="genre-tags-container"><span class="genre-label">Error loading data</span></div>
+            `;
+        }
+    }
+}
+
+// ==================== SIDE PANEL (GENRE / YEARS / PRODUCTION) ====================
+function renderSidePanel() {
+    // Disabled: side panel now shows episode list (sideepisodeListContainer)
+    return;
+    const panel = document.querySelector('.side-panel');
+    if (!panel || !allVideos || allVideos.length === 0) return;
+    
+    const styleId = 'side-panel-style';
+    if (!document.getElementById(styleId)) {
+        const st = document.createElement('style');
+        st.id = styleId;
+        st.textContent = `
+            .side-tabs {
+                display: flex;
+                border-bottom: 2px solid #a200f9;
+            }
+            .side-tab {
+                flex: 1;
+                background: none;
+                border: none;
+                color: #999;
+                padding: 10px 4px;
+                font-size: 12px;
+                font-weight: 700;
+                text-transform: uppercase;
+                cursor: pointer;
+                transition: all 0.2s;
+                letter-spacing: 0.5px;
+            }
+            .side-tab:hover { color: #fff; background: #1c1c1c; }
+            .side-tab.active { color: #fff; background: #a200f9; }
+            .side-block { padding: 12px; border-bottom: 1px solid #333; }
+            .side-block:last-child { border-bottom: none; }
+            .side-block-title {
+                color: #a200f9;
+                font-size: 14px;
+                font-weight: 700;
+                letter-spacing: 1px;
+                text-transform: uppercase;
+                margin-bottom: 10px;
+                border-bottom: 2px solid #a200f9;
+                padding-bottom: 6px;
+            }
+            .side-items { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto; }
+            .side-items::-webkit-scrollbar { width: 4px; }
+            .side-items::-webkit-scrollbar-thumb { background: #a200f9; border-radius: 4px; }
+            .side-item {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                color: #ccc;
+                padding: 6px 8px;
+                border-radius: 4px;
+                font-size: 13px;
+                text-decoration: none;
+                transition: all 0.2s;
+            }
+            .side-item:hover { background: #a200f9; color: #fff; padding-left: 12px; }
+            .side-item:hover .side-count { color: #fff6f6; }
+            .side-item:hover .side-icon { color: #fffeff; }
+            .side-icon { color: #a200f9; font-size: 12px; margin-right: 6px; flex-shrink: 0; }
+            .side-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+            .side-count { color: #a200f9; font-size: 12px; margin-left: 8px; flex-shrink: 0; }
+            .side-empty { color: #666; font-size: 13px; }
+            .side-recommend-title {
+                color: #a200f9;
+                font-size: 14px;
+                font-weight: 700;
+                letter-spacing: 1px;
+                text-transform: uppercase;
+                margin-bottom: 10px;
+                border-bottom: 2px solid #a200f9;
+                padding-bottom: 6px;
+            }
+            .side-recommend-items { display: flex; flex-direction: column; gap: 8px; max-height: 500px; overflow-y: auto; }
+            .side-recommend-items::-webkit-scrollbar { width: 4px; }
+            .side-recommend-items::-webkit-scrollbar-thumb { background: #a200f9; border-radius: 4px; }
+            .side-recommend-item {
+                display: flex;
+                flex-direction: column;
+                align-items: stretch;
+                padding: 4px;
+                border-radius: 4px;
+                text-decoration: none;
+                transition: all 0.2s;
+                background: #1a1a1a;
+                border: 1px solid #333;
+            }
+            .side-recommend-item:hover { border-color: #a200f9; background: #222; }
+            .side-recommend-thumb-wrap {
+                position: relative;
+                width: 280px;
+                height: 130px;
+                border-radius: 3px;
+                overflow: hidden;
+                flex-shrink: 0;
+                background: #111;
+            }
+            .side-recommend-thumb {
+                width: 100%;
+                height: 100%;
+                object-fit: cover;
+                object-position: top;
+                display: block;
+            }
+            .side-recommend-overlay {
+                position: absolute;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                padding: 6px;
+                background: linear-gradient(transparent, rgba(0,0,0,0.85));
+            }
+            .side-recommend-name {
+                color: #fff;
+                font-size: 12px;
+                line-height: 1.4;
+                overflow: hidden;
+                display: -webkit-box;
+                -webkit-line-clamp: 2;
+                -webkit-box-orient: vertical;
+            }
+            .side-recommend-item:hover .side-recommend-name { color: #fff; }
+        `;
+        document.head.appendChild(st);
+    }
+    
+    const genreMap = new Map();
+    const studioMap = new Map();
+    const yearMap = new Map();
+    
+    allVideos.forEach(video => {
+        if (video.genre) {
+            video.genre.split(',').map(g => g.trim()).filter(Boolean).forEach(g => {
+                genreMap.set(g, (genreMap.get(g) || 0) + 1);
+            });
+        }
+        if (video.studio) {
+            video.studio.split(',').map(s => s.trim()).filter(Boolean).forEach(s => {
+                if (s.toLowerCase() !== "n/a") {
+                    studioMap.set(s, (studioMap.get(s) || 0) + 1);
+                }
+            });
+        }
+        const year = (video['First air date'] || video.date || "").toString().slice(-4);
+        if (year && year.length === 4) {
+            yearMap.set(year, (yearMap.get(year) || 0) + 1);
         }
     });
-
-    const initialComicId = getComicIdFromUrl();
-    const titleSpan = document.getElementById('pageTitleNumber');
-    if (titleSpan) titleSpan.textContent = `#${initialComicId}`;
-    try { document.title = `#${initialComicId}`; } catch (e) {}
-    currentPageTitle = `#${initialComicId}`;
     
-    // Preconnect host gambar (hemat waktu handshake/TLS tiap koneksi baru)
-    try {
-        ["https://i.ibb.co.com", "https://images.weserv.nl"].forEach(function(h) {
-            var pc = document.createElement("link");
-            pc.rel = "preconnect";
-            pc.href = h;
-            pc.crossOrigin = "anonymous";
-            document.head.appendChild(pc);
+    const buildList = (title, map, block, isYear = false) => {
+        const items = Array.from(map.entries())
+            .sort((a, b) => isYear ? b[0].localeCompare(a[0]) : a[0].localeCompare(b[0]))
+            .map(([name, count]) => `
+                <a class="side-item" data-filter="${escapeHtml(name)}" href="../genre.html?genre=${encodeURIComponent(name)}">
+                    <span class="side-icon"><i class="fa-solid fa-caret-right"></i></span><span class="side-name">${escapeHtml(name)}</span><span class="side-count">${count}</span>
+                </a>
+            `).join('');
+        return `
+            <div class="side-block" data-block="${block}" style="display:${block === 'genre' ? 'block' : 'none'}">
+                <div class="side-items">${items || '<div class="side-empty">Kosong</div>'}</div>
+            </div>
+        `;
+    };
+    
+    panel.innerHTML = `
+        <div class="side-tabs">
+            <button class="side-tab active" data-tab="genre">Genre</button>
+            <button class="side-tab" data-tab="years">Years</button>
+            <button class="side-tab" data-tab="production">Production</button>
+        </div>
+        ${buildList('Genre', genreMap, 'genre')}
+        ${buildList('Years', yearMap, 'years', true)}
+        ${buildList('Production', studioMap, 'production')}
+        <div class="side-block">
+            <div class="side-recommend-title">Recommend</div>
+            <div class="side-recommend-items">${renderSideRecommend()}</div>
+        </div>
+    `;
+    
+    panel.querySelectorAll('.side-tab').forEach(tab => {
+        tab.addEventListener('click', () => {
+            panel.querySelectorAll('.side-tab').forEach(t => t.classList.remove('active'));
+            tab.classList.add('active');
+            panel.querySelectorAll('.side-block').forEach(b => b.style.display = 'none');
+            const target = panel.querySelector(`.side-block[data-block="${tab.dataset.tab}"]`);
+            if (target) target.style.display = 'block';
         });
-    } catch (e) {}
-    injectInfoCSS();
-    ensureInfoContainer();
-    loadData().then(function() {
-        if (window.refreshComicCounts) window.refreshComicCounts();
-        return loadIdPictures();
-    }).then(function() { initGallery(); });
-    setupEventListeners();
+    });
+}
+
+// ==================== SIDE PANEL RECOMMEND ====================
+function renderSideRecommend(count = 6) {
+    if (!allVideos || allVideos.length === 0) return '<div class="side-empty">Kosong</div>';
+    
+    let pool = allVideos.slice();
+    if (window.SELECTED_VIDEO_TITLE) {
+        pool = pool.filter(v => !titleMatches(v.title, window.SELECTED_VIDEO_TITLE));
+    }
+    if (window.SIDE_SIMILAR_TITLES && window.SIDE_SIMILAR_TITLES.length > 0) {
+        pool = pool.filter(v => !window.SIDE_SIMILAR_TITLES.includes(v.title));
+    }
+    // Fisher-Yates shuffle for randomness
+    for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    let recommended = pool.slice(0, count);
+    
+    return recommended.map(v => {
+        const img = (v.image && v.image.trim() !== '')
+            ? `<img class="side-recommend-thumb" src="${escapeHtml(v.image)}" alt="" onerror="this.style.display='none'">`
+            : '<div class="side-recommend-thumb"></div>';
+        return `
+            <a class="side-recommend-item" href="${encodeURIComponent(v.link)}">
+                <div class="side-recommend-thumb-wrap">
+                    ${img}
+                    <div class="side-recommend-overlay"><span class="side-recommend-name">${escapeHtml(v.title)}</span></div>
+                </div>
+            </a>
+        `;
+    }).join('');
+}
+
+// ==================== START ====================
+document.addEventListener("DOMContentLoaded", () => {
+    console.log("DOM ready, memulai aplikasi...");
+    loadData();
 });
-
-// (modul iklan mode baca dihapus)
-
-// ========= PAUSE SOCIALBAR SAAT MODE BACA =========
-// Hanya menyembunyikan wadah socialbar selama reader buka, dibalikkan saat tutup.
-(function() {
-    var HIDE_ATTR = "data-reader-hidden";
-
-    function isReaderOpen() {
-        var r = document.getElementById("manga-reader");
-        if (!r) return false;
-        try { return window.getComputedStyle(r).display !== "none"; }
-        catch (e) { return r.style.display === "flex"; }
-    }
-
-    function isSocialBar(el) {
-        if (!el || el.nodeType !== 1) return false;
-        var tag = el.tagName;
-        if (tag !== "DIV" && tag !== "IFRAME") return false;
-        if (el.parentNode !== document.documentElement) return false;
-        var id = el.id || "";
-        if (id.indexOf("container-") === 0) return true;
-        if (el.hasAttribute && el.hasAttribute(HIDE_ATTR)) return true;
-        try { if (el.querySelector && el.querySelector("iframe")) return true; }
-        catch (e) {}
-        return false;
-    }
-    function hideSocialBars() {
-        try {
-            var kids = document.documentElement.children;
-            for (var i = 0; i < kids.length; i++) {
-                var el = kids[i];
-                if (isSocialBar(el)) {
-                    if (!el.hasAttribute(HIDE_ATTR)) {
-                        el.setAttribute(HIDE_ATTR, "1");
-                        el.setAttribute("data-rd-visibility", el.style.visibility || "");
-                        el.setAttribute("data-rd-pointer", el.style.pointerEvents || "");
-                    }
-                    // JANGAN pakai display:none — iframe iklan bisa gagal render
-                    // (gambar rusak) setelah dipaksa display:none lalu dimunculkan lagi.
-                    el.style.visibility = "hidden";
-                    el.style.pointerEvents = "none";
-                }
-            }
-        } catch (e) {}
-    }    function showSocialBars() {
-        try {
-            var list = document.querySelectorAll("[" + HIDE_ATTR + "]");
-            for (var i = 0; i < list.length; i++) {
-                list[i].style.visibility = list[i].getAttribute("data-rd-visibility") || "";
-                list[i].style.pointerEvents = list[i].getAttribute("data-rd-pointer") || "";
-                list[i].removeAttribute(HIDE_ATTR);
-                list[i].removeAttribute("data-rd-visibility");
-                list[i].removeAttribute("data-rd-pointer");
-            }
-        } catch (e) {}
-    }
-
-    var socialEnforcer = null;
-    function startEnforce() {
-        hideSocialBars();
-        if (!window.MutationObserver || socialEnforcer) return;
-        socialEnforcer = new MutationObserver(function(muts) {
-            if (!isReaderOpen()) return;
-            for (var i = 0; i < muts.length; i++) {
-                var m = muts[i];
-                if (m.type === "childList") {
-                    for (var j = 0; j < m.addedNodes.length; j++) {
-                        var n = m.addedNodes[j];
-                        if (n && n.nodeType === 1 && isSocialBar(n)) {
-                            if (!n.hasAttribute(HIDE_ATTR)) {
-                                n.setAttribute(HIDE_ATTR, "1");
-                                n.setAttribute("data-rd-visibility", n.style.visibility || "");
-                                n.setAttribute("data-rd-pointer", n.style.pointerEvents || "");
-                            }
-                            n.style.visibility = "hidden";
-                            n.style.pointerEvents = "none";
-                        }
-                    }
-                }
-            }
-        });
-        try {
-            // Cukup pantau elemen baru. Jangan pantau atribut style:
-            // dulu kode ini "berkelahi" dengan script iklan dan merusak tampilannya.
-            socialEnforcer.observe(document.documentElement, { childList: true });
-        } catch (e) {}
-    }
-
-    function stopEnforce() {
-        if (socialEnforcer) {
-            try { socialEnforcer.disconnect(); } catch (e) {}
-            socialEnforcer = null;
-        }
-        showSocialBars();
-    }
-
-    var readerEl = document.getElementById("manga-reader");
-    if (readerEl && window.MutationObserver) {
-        var lastOpen = isReaderOpen();
-        if (lastOpen) startEnforce();
-        new MutationObserver(function() {
-            var open = isReaderOpen();
-            if (open === lastOpen) return;
-            lastOpen = open;
-            if (open) startEnforce(); else stopEnforce();
-        }).observe(readerEl, { attributes: true, attributeFilter: ["style", "class"] });
-    }
-
-    // Dipakai langsung oleh openReader()/closeReader() supaya tidak menunggu observer.
-    window.__vhHideSocialBars = startEnforce;
-    window.__vhShowSocialBars = stopEnforce;
-})();
